@@ -15,7 +15,7 @@ import {
   getFriendTag,
   sortFriendsByStatus,
 } from './friends';
-import { CarromNetworkClient, ShotPacket, StateSyncPacket, UserSearchResult } from './network';
+import { CarromNetworkClient, ConnectionMode, ShotPacket, StateSyncPacket, UserSearchResult } from './network';
 import {
   CarromPhysicsWorld,
   DEFAULT_PHYSICS_CONFIG,
@@ -418,18 +418,37 @@ class CarromDuoGame {
     if (el) el.textContent = val;
   }
 
-  private updateConnectionPills(mode: 'server' | 'connecting' | 'local-tab'): void {
+  private updateConnectionPills(mode: ConnectionMode): void {
     const label =
       mode === 'server'
         ? '🟢 Live Server Connected'
+        : mode === 'cloud'
+          ? '🟢 Online Cloud Connected'
+          : mode === 'connecting'
+            ? '🟡 Connecting Online...'
+            : '🟣 Local Tab Relay • Tap for Server';
+    const cssClass =
+      mode === 'server' || mode === 'cloud'
+        ? 'server'
         : mode === 'connecting'
-          ? '🟡 Connecting to Server...'
-          : '🟣 Local Tab Relay • Tap for Server';
+          ? 'connecting'
+          : '';
     for (const id of ['fr-conn-pill', 'fl-conn-pill']) {
       const el = document.getElementById(id);
       if (!el) continue;
       el.textContent = label;
-      el.className = `conn-pill ${mode === 'server' ? 'server' : mode === 'connecting' ? 'connecting' : ''}`;
+      el.className = `conn-pill ${cssClass}`.trim();
+    }
+    const wsStatusEl = document.getElementById('m-ws-status');
+    if (wsStatusEl) {
+      wsStatusEl.textContent =
+        mode === 'server'
+          ? 'Connected to Custom Server'
+          : mode === 'cloud'
+            ? 'Auto Cloud Relay Active'
+            : mode === 'connecting'
+              ? 'Connecting...'
+              : 'Offline / Local Tab Relay';
     }
   }
 
@@ -1059,10 +1078,12 @@ class CarromDuoGame {
       const connMode = this.net.getConnectionMode();
       const connText =
         connMode === 'server'
-          ? 'Connected to Live Server'
-          : connMode === 'connecting'
-            ? 'Connecting...'
-            : 'Local Tab Relay (Set URL for Cross-Device)';
+          ? 'Connected to Custom Server'
+          : connMode === 'cloud'
+            ? 'Auto Cloud Relay Active'
+            : connMode === 'connecting'
+              ? 'Connecting...'
+              : 'Offline / Local Tab Relay';
 
       body.innerHTML = `
         <div class="setting-row-stack">
@@ -1100,11 +1121,11 @@ class CarromDuoGame {
         </div>
         <div class="setting-row-stack">
           <div class="setting-row-top">
-            <span>Multiplayer Server</span>
+            <span>Multiplayer Server (Optional)</span>
             <span style="font-size:11px; color:var(--ink-muted);" id="m-ws-status">${connText}</span>
           </div>
           <div style="display:flex; gap:6px;">
-            <input id="m-ws-url" class="friends-search-input" style="min-height:36px; font-size:12px; padding:6px 10px;" placeholder="wss://your-server-host" value="${escapeHtml(currentWs)}" aria-label="Multiplayer WebSocket Server URL">
+            <input id="m-ws-url" class="friends-search-input" style="min-height:36px; font-size:12px; padding:6px 10px;" placeholder="Blank = Auto Cloud (or wss://...)" value="${escapeHtml(currentWs)}" aria-label="Multiplayer WebSocket Server URL">
             <button class="small-pill-btn" id="m-ws-save">CONNECT</button>
           </div>
         </div>
@@ -1193,7 +1214,7 @@ class CarromDuoGame {
         this.net.setCustomServerUrl(url);
         const stEl = body.querySelector('#m-ws-status');
         if (stEl) {
-          stEl.textContent = url ? 'Connecting...' : 'Switched to Local Tab Relay';
+          stEl.textContent = url ? 'Connecting...' : 'Switching to Auto Cloud Relay...';
         }
       });
     } else if (kind === 'modes') {
@@ -2049,9 +2070,9 @@ class CarromDuoGame {
       const tip = document.createElement('div');
       tip.className = 'friends-empty-state';
       tip.textContent =
-        this.net.getConnectionMode() === 'server'
-          ? 'Only real registered players appear here. Search by your friend’s Name or Name#Tag to send a live friend request.'
-          : 'Only real players appear here. Connect both devices to the Multiplayer Server (tap the status pill above) or open a second tab to search and add real friends.';
+        this.net.isOnlineCrossDevice()
+          ? 'Only real online players appear here. Ask your friend to open Carrom Duo and search by their Name or Name#Tag to send a live friend request.'
+          : 'Connecting to the online relay... Once connected, search by your friend’s Name or Name#Tag to add them across devices.';
       listEl.appendChild(tip);
     }
   }

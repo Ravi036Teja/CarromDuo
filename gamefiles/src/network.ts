@@ -9,7 +9,10 @@ import {
   PlayerProfile,
   RulesState,
 } from './types';
+import { MqttRelayClient } from './mqtt';
 import type { VoiceSignalPayload } from './voice';
+
+export type ConnectionMode = 'server' | 'cloud' | 'connecting' | 'local-tab';
 
 export interface ShotPacket {
   strikerX: number;
@@ -40,7 +43,7 @@ export interface UserSearchResult {
 
 export interface NetworkCallbacks {
   onStatus?: (msg: string) => void;
-  onConnectionChange?: (mode: 'server' | 'connecting' | 'local-tab') => void;
+  onConnectionChange?: (mode: ConnectionMode) => void;
   onRoomCreated?: (code: string) => void;
   onRoomJoined?: (code: string, localPlayer: PlayerId, opponent: OpponentInfo) => void;
   onRoomError?: (msg: string) => void;
@@ -65,6 +68,13 @@ export interface NetworkCallbacks {
   onFriendInviteReceived?: (invite: MatchInvite) => void;
 }
 
+interface CloudPeerRecord extends UserSearchResult {
+  lastSeen: number;
+}
+
+const MQTT_PREFIX = 'carromduo/v1';
+const PRESENCE_STALE_MS = 90_000;
+
 function generateRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
@@ -79,12 +89,14 @@ function generateClientId(): string {
 }
 
 /**
- * Production dual-transport real-time multiplayer & social client:
- * 1. Connects to a live WebSocket server (via window.CARROM_WS_URL, ?ws=..., or saved Settings URL)
- *    with automatic reconnect, heartbeat keepalive, and message queuing during handshake.
- * 2. Also relays over BroadcastChannel('carrom_duo_mp_v2') for same-browser multi-tab testing
- *    so two real tabs can search each other, send friend requests, invite, join rooms, and play live.
- * 3. NEVER fabricates fake friends or fake friend requests.
+ * Production multi-transport real-time multiplayer & social client:
+ * 1. Custom WebSocket Server (via window.CARROM_WS_URL, ?ws=..., or saved Settings URL)
+ *    for self-hosted Node.js servers (`server/ws-server.mjs`).
+ * 2. Automatic Zero-Config Cloud Relay (MQTT 3.1.1 over WSS with public broker failover)
+ *    so static deployments like Vercel work cross-device out of the box for private rooms,
+ *    user discovery, friend requests, live presence, matchmaking, and WebRTC voice signaling.
+ * 3. BroadcastChannel('carrom_duo_mp_v2') fallback for instant same-browser multi-tab play.
+ * 4. NEVER fabricates fake friends or fake friend requests.
  */
 export class CarromNetworkClient {
   private clientId = generateClientId();
@@ -98,6 +110,16 @@ export class CarromNetworkClient {
   private bc: BroadcastChannel | null = null;
   private callbacks: NetworkCallbacks;
 
+  // Automatic zero-config Cloud Relay (MQTT over WSS)
+  private mqtt: MqttRelayClient;
+  private cloudReady = false;
+  private presenceHeartbeat: number | null = null;
+  private presenceSweep: number | null = null;
+  private subscribedAccountId: string | null = null;
+  private subscribedRoomCode: string | null = null;
+  private subscribedMatchMode: GameMode | null = null;
+  private cloudPeers = new Map<string, CloudPeerRecord>();
+
   public roomCode: string | null = null;
   public localPlayer: PlayerId = 1;
   public connected = false;
@@ -108,6 +130,7 @@ export class CarromNetworkClient {
 
   private searchTimer: number | null = null;
   private joinTimeoutTimer: number | null = null;
+  private joinRetryTimers: number[] = [];
   private activeMode: GameMode = 'classic';
   private localProfile: PlayerProfile | null = null;
   private localPresenceStatus: 'online' | 'in-match' = 'online';
@@ -118,18 +141,41 @@ export class CarromNetworkClient {
   constructor(callbacks: NetworkCallbacks) {
     this.callbacks = callbacks;
     this.initBroadcastChannel();
+
+    this.mqtt = new MqttRelayClient({
+      onConnect: () => this.onCloudOpen(),
+      onDisconnect: () => this.onCloudDisconnect(),
+      onMessage: (topic, payload) => this.handleMqttMessage(topic, payload),
+    });
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => this.publishOfflinePresence());
+      window.addEventListener('beforeunload', () => this.publishOfflinePresence());
+      window.addEventListener('online', () => {
+        if (!this.wsUrl && !this.cloudReady) {
+          this.startCloudRelay();
+        }
+      });
+    }
+
     const configured = this.getConfiguredWsUrl();
     if (configured) {
       this.connectWebSocket(configured);
     } else {
-      this.callbacks.onConnectionChange?.('local-tab');
+      this.startCloudRelay();
     }
   }
 
-  public getConnectionMode(): 'server' | 'connecting' | 'local-tab' {
+  public getConnectionMode(): ConnectionMode {
     if (this.wsReady && this.ws && this.ws.readyState === WebSocket.OPEN) return 'server';
     if (this.wsUrl && this.ws && this.ws.readyState === WebSocket.CONNECTING) return 'connecting';
+    if (!this.wsUrl && this.cloudReady && this.mqtt.isConnected()) return 'cloud';
+    if (!this.wsUrl && this.mqtt.isConnecting()) return 'connecting';
     return 'local-tab';
+  }
+
+  public isOnlineCrossDevice(): boolean {
+    return this.wsReady || this.cloudReady;
   }
 
   public getActiveServerUrl(): string {
@@ -141,10 +187,380 @@ export class CarromNetworkClient {
     if (!clean) {
       this.disconnectWebSocket();
       this.wsUrl = null;
+      this.startCloudRelay();
+      return;
+    }
+    this.stopCloudRelay();
+    this.connectWebSocket(clean);
+  }
+
+  private canUseAutoCloudRelay(): boolean {
+    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return false;
+    if (typeof navigator !== 'undefined') {
+      if (navigator.webdriver) return false;
+      if (navigator.onLine === false) return false;
+    }
+    return true;
+  }
+
+  private startCloudRelay(): void {
+    if (this.wsUrl) return;
+    if (!this.canUseAutoCloudRelay()) {
       this.callbacks.onConnectionChange?.('local-tab');
       return;
     }
-    this.connectWebSocket(clean);
+    this.callbacks.onConnectionChange?.('connecting');
+    this.mqtt.connect();
+  }
+
+  private stopCloudRelay(): void {
+    this.cloudReady = false;
+    this.clearCloudTimers();
+    this.subscribedAccountId = null;
+    this.subscribedRoomCode = null;
+    this.subscribedMatchMode = null;
+    this.mqtt.disconnect();
+  }
+
+  private clearCloudTimers(): void {
+    if (this.presenceHeartbeat !== null) {
+      window.clearInterval(this.presenceHeartbeat);
+      this.presenceHeartbeat = null;
+    }
+    if (this.presenceSweep !== null) {
+      window.clearInterval(this.presenceSweep);
+      this.presenceSweep = null;
+    }
+  }
+
+  private onCloudOpen(): void {
+    if (this.wsUrl) {
+      this.mqtt.disconnect();
+      return;
+    }
+    this.cloudReady = true;
+    this.callbacks.onConnectionChange?.('cloud');
+
+    // Subscribe to global real-player presence directory
+    this.mqtt.subscribe(`${MQTT_PREFIX}/presence/+`);
+
+    // Subscribe to personal inbox, friend requests, and friend accepts
+    if (this.localProfile) {
+      this.ensureAccountSubscriptions(this.localProfile.id);
+      this.publishCloudPresence(this.localPresenceStatus);
+    }
+
+    // Re-attach active room if user created/joined while connecting
+    if (this.roomCode) {
+      this.attachCloudRoom(this.roomCode, this.localPlayer === 1);
+      if (this.localPlayer === 1 && this.localProfile) {
+        this.publishRoomHostInfo(this.roomCode);
+      } else if (this.localPlayer === 2 && !this.connected && this.localProfile) {
+        this.sendCloudRoomMessage(this.roomCode, {
+          type: 'room_join',
+          code: this.roomCode,
+          player: {
+            id: this.localProfile.id,
+            name: this.localProfile.name,
+            avatar: this.localProfile.avatar,
+            level: this.localProfile.level,
+          },
+        });
+      }
+    }
+
+    // Re-attach matchmaking if currently searching
+    if (this.searchTimer !== null && !this.connected && this.localProfile) {
+      const mmTopic = `${MQTT_PREFIX}/matchmaking/${this.activeMode}`;
+      this.subscribedMatchMode = this.activeMode;
+      this.mqtt.subscribe(mmTopic);
+      this.mqtt.publish(
+        mmTopic,
+        JSON.stringify({
+          type: 'match_search',
+          from: this.clientId,
+          mode: this.activeMode,
+          player: {
+            id: this.localProfile.id,
+            name: this.localProfile.name,
+            avatar: this.localProfile.avatar,
+            level: this.localProfile.level,
+          },
+        }),
+        false
+      );
+    }
+
+    // Keep presence fresh & detect stale/offline friends
+    this.clearCloudTimers();
+    this.presenceHeartbeat = window.setInterval(() => {
+      if (this.cloudReady && this.localProfile) {
+        this.publishCloudPresence(this.localPresenceStatus);
+      }
+    }, 25000);
+
+    this.presenceSweep = window.setInterval(() => {
+      const now = Date.now();
+      for (const peer of this.cloudPeers.values()) {
+        if (peer.status !== 'offline' && now - peer.lastSeen > PRESENCE_STALE_MS) {
+          peer.status = 'offline';
+          peer.statusDetail = 'Offline';
+          this.callbacks.onPresenceUpdate?.({
+            id: peer.id,
+            tag: peer.tag,
+            name: peer.name,
+            avatar: peer.avatar,
+            level: peer.level,
+            trophies: peer.trophies,
+            status: 'offline',
+            statusDetail: 'Offline',
+          });
+        }
+      }
+    }, 20000);
+  }
+
+  private onCloudDisconnect(): void {
+    this.cloudReady = false;
+    this.clearCloudTimers();
+    if (!this.wsUrl) {
+      this.callbacks.onConnectionChange?.('local-tab');
+    }
+  }
+
+  private ensureAccountSubscriptions(accountId: string): void {
+    if (!accountId) return;
+    if (this.subscribedAccountId && this.subscribedAccountId !== accountId) {
+      this.mqtt.unsubscribe(`${MQTT_PREFIX}/inbox/${this.subscribedAccountId}`);
+      this.mqtt.unsubscribe(`${MQTT_PREFIX}/req/${this.subscribedAccountId}/+`);
+      this.mqtt.unsubscribe(`${MQTT_PREFIX}/acc/${this.subscribedAccountId}/+`);
+    }
+    this.subscribedAccountId = accountId;
+    this.mqtt.subscribe(`${MQTT_PREFIX}/inbox/${accountId}`);
+    this.mqtt.subscribe(`${MQTT_PREFIX}/req/${accountId}/+`);
+    this.mqtt.subscribe(`${MQTT_PREFIX}/acc/${accountId}/+`);
+  }
+
+  private publishCloudPresence(status: 'online' | 'in-match' | 'offline'): void {
+    if (!this.cloudReady || !this.localProfile) return;
+    const p = this.localProfile;
+    this.mqtt.publish(
+      `${MQTT_PREFIX}/presence/${p.id}`,
+      JSON.stringify({
+        id: p.id,
+        tag: p.tag,
+        name: p.name,
+        avatar: p.avatar,
+        level: p.level,
+        trophies: p.trophies,
+        status,
+        clientId: this.clientId,
+        ts: Date.now(),
+      }),
+      true
+    );
+  }
+
+  private publishOfflinePresence(): void {
+    if (this.cloudReady && this.localProfile) {
+      this.publishCloudPresence('offline');
+    }
+    if (this.cloudReady && this.roomCode && this.localPlayer === 1) {
+      this.mqtt.publish(`${MQTT_PREFIX}/room/${this.roomCode}/host`, '', true);
+    }
+  }
+
+  private attachCloudRoom(code: string, isHost: boolean): void {
+    if (this.subscribedRoomCode && this.subscribedRoomCode !== code) {
+      this.detachCloudRoom();
+    }
+    this.subscribedRoomCode = code;
+    this.mqtt.subscribe(`${MQTT_PREFIX}/room/${code}/msg`);
+    if (!isHost) {
+      this.mqtt.subscribe(`${MQTT_PREFIX}/room/${code}/host`);
+    }
+  }
+
+  private detachCloudRoom(): void {
+    if (!this.subscribedRoomCode) return;
+    const code = this.subscribedRoomCode;
+    this.subscribedRoomCode = null;
+    this.mqtt.unsubscribe(`${MQTT_PREFIX}/room/${code}/msg`);
+    this.mqtt.unsubscribe(`${MQTT_PREFIX}/room/${code}/host`);
+  }
+
+  private publishRoomHostInfo(code: string): void {
+    if (!this.cloudReady || !this.localProfile) return;
+    this.mqtt.publish(
+      `${MQTT_PREFIX}/room/${code}/host`,
+      JSON.stringify({
+        type: 'room_host_info',
+        code,
+        mode: this.activeMode,
+        from: this.clientId,
+        player: {
+          id: this.localProfile.id,
+          name: this.localProfile.name,
+          avatar: this.localProfile.avatar,
+          level: this.localProfile.level,
+        },
+        ts: Date.now(),
+      }),
+      true
+    );
+  }
+
+  private sendCloudRoomMessage(code: string, payload: Record<string, unknown>): void {
+    if (!this.cloudReady) return;
+    const envelope = {
+      ...payload,
+      from: this.clientId,
+      roomCode: code,
+    };
+    this.mqtt.publish(`${MQTT_PREFIX}/room/${code}/msg`, JSON.stringify(envelope), false);
+  }
+
+  private handleMqttMessage(topic: string, payload: string): void {
+    if (this.wsUrl) return; // Custom server takes precedence
+    if (!payload) return; // Retained topic cleared
+
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    // 1. Presence directory update: carromduo/v1/presence/<accountId>
+    if (topic.startsWith(`${MQTT_PREFIX}/presence/`)) {
+      const id = String(msg.id || '');
+      if (!id || (this.localProfile && id === this.localProfile.id)) return;
+      const ts = Number(msg.ts) || 0;
+      const rawStatus = String(msg.status || 'offline');
+      const isFresh = Date.now() - ts < PRESENCE_STALE_MS;
+      const status: 'online' | 'in-match' | 'offline' =
+        rawStatus === 'offline' || !isFresh
+          ? 'offline'
+          : rawStatus === 'in-match'
+            ? 'in-match'
+            : 'online';
+      const statusDetail =
+        status === 'online' ? 'Online Now' : status === 'in-match' ? 'In a Match' : 'Offline';
+
+      const record: CloudPeerRecord = {
+        id,
+        tag: String(msg.tag || '1000'),
+        name: String(msg.name || 'PLAYER'),
+        avatar: String(msg.avatar || 'assets/avatar_boy.png'),
+        level: Math.max(1, Number(msg.level) || 1),
+        trophies: Math.max(0, Number(msg.trophies) || 0),
+        status,
+        statusDetail,
+        lastSeen: ts || Date.now(),
+      };
+      this.cloudPeers.set(id, record);
+      this.callbacks.onPresenceUpdate?.({
+        id: record.id,
+        tag: record.tag,
+        name: record.name,
+        avatar: record.avatar,
+        level: record.level,
+        trophies: record.trophies,
+        status: record.status,
+        statusDetail: record.statusDetail,
+      });
+      return;
+    }
+
+    // 2. Incoming retained friend request: carromduo/v1/req/<myId>/<senderId>
+    if (this.localProfile && topic.startsWith(`${MQTT_PREFIX}/req/${this.localProfile.id}/`)) {
+      if (msg.fromId && msg.fromId !== this.localProfile.id) {
+        const req: FriendRequest = {
+          id: String(msg.id || `req_${msg.fromId}`),
+          fromId: String(msg.fromId),
+          tag: msg.tag ? String(msg.tag) : undefined,
+          name: String(msg.name || 'PLAYER'),
+          avatar: String(msg.avatar || 'assets/avatar_boy.png'),
+          level: Math.max(1, Number(msg.level) || 1),
+          trophies: Math.max(0, Number(msg.trophies) || 0),
+          note: msg.note ? String(msg.note) : undefined,
+          createdAt: Number(msg.createdAt) || Date.now(),
+        };
+        this.callbacks.onFriendRequestReceived?.(req);
+      }
+      return;
+    }
+
+    // 3. Incoming retained friend acceptance: carromduo/v1/acc/<myId>/<friendId>
+    if (this.localProfile && topic.startsWith(`${MQTT_PREFIX}/acc/${this.localProfile.id}/`)) {
+      if (msg.id && msg.id !== this.localProfile.id) {
+        const friend: FriendEntry = {
+          id: String(msg.id),
+          tag: msg.tag ? String(msg.tag) : undefined,
+          name: String(msg.name || 'FRIEND'),
+          avatar: String(msg.avatar || 'assets/avatar_boy.png'),
+          level: Math.max(1, Number(msg.level) || 1),
+          trophies: Math.max(0, Number(msg.trophies) || 0),
+          status: msg.status === 'in-match' ? 'in-match' : 'online',
+          statusDetail: msg.status === 'in-match' ? 'In a Match' : 'Online Now',
+        };
+        // Clear retained accept notification so it is not re-processed on reload
+        this.mqtt.publish(topic, '', true);
+        this.callbacks.onFriendRequestAccepted?.(friend);
+      }
+      return;
+    }
+
+    // 4. Personal ephemeral inbox (match invites): carromduo/v1/inbox/<myId>
+    if (this.localProfile && topic === `${MQTT_PREFIX}/inbox/${this.localProfile.id}`) {
+      if (msg.type === 'friend_invite' && msg.player && msg.code) {
+        const p = msg.player as { id: string; name: string; avatar: string; level: number };
+        if (p.id !== this.localProfile.id) {
+          this.callbacks.onFriendInviteReceived?.({
+            id: `inv_${Date.now()}`,
+            fromId: p.id,
+            fromName: p.name,
+            fromAvatar: p.avatar,
+            fromLevel: p.level,
+            roomCode: String(msg.code),
+            mode: (msg.mode as GameMode) || 'classic',
+            ts: Date.now(),
+          });
+        }
+      }
+      return;
+    }
+
+    // 5. Room host metadata discovery: carromduo/v1/room/<code>/host
+    if (topic.endsWith('/host') && msg.type === 'room_host_info') {
+      if (
+        this.roomCode &&
+        msg.code === this.roomCode &&
+        this.localPlayer === 2 &&
+        !this.connected &&
+        msg.from !== this.clientId &&
+        this.localProfile
+      ) {
+        // Host room exists on cloud! Send join immediately
+        this.sendCloudRoomMessage(this.roomCode, {
+          type: 'room_join',
+          code: this.roomCode,
+          player: {
+            id: this.localProfile.id,
+            name: this.localProfile.name,
+            avatar: this.localProfile.avatar,
+            level: this.localProfile.level,
+          },
+        });
+      }
+      return;
+    }
+
+    // 6. Room & Matchmaking messages
+    if (msg.from === this.clientId) return;
+    if (msg.targetClientId && msg.targetClientId !== this.clientId) return;
+    this.handleMessage(msg, 'cloud');
   }
 
   private initBroadcastChannel(): void {
@@ -216,7 +632,6 @@ export class CarromNetworkClient {
         if (this.localProfile) {
           this.registerProfile(this.localProfile, this.localPresenceStatus);
         }
-        // Flush any queued messages sent while connecting
         const queued = this.outgoingQueue.splice(0);
         for (const msg of queued) {
           this.sendRaw(msg);
@@ -283,6 +698,24 @@ export class CarromNetworkClient {
       if (this.outgoingQueue.length < 32 && payload.type !== 'ping') {
         this.outgoingQueue.push(payload);
       }
+    } else if (!this.wsUrl && this.cloudReady && this.roomCode) {
+      // Relay room-scoped packets over Cloud Relay
+      const t = String(payload.type || '');
+      if (
+        t === 'room_join' ||
+        t === 'room_welcome' ||
+        t === 'room_ready' ||
+        t === 'striker_move' ||
+        t === 'shot' ||
+        t === 'state_sync' ||
+        t === 'chat' ||
+        t === 'voice_signal' ||
+        t === 'rematch_request' ||
+        t === 'rematch_accept' ||
+        t === 'room_leave'
+      ) {
+        this.sendCloudRoomMessage(this.roomCode, payload);
+      }
     }
 
     if (this.bc) {
@@ -294,10 +727,18 @@ export class CarromNetworkClient {
     }
   }
 
-  /** Register this device's unique real account with the server & local tabs */
+  /** Register this device's unique real account with the server, cloud relay & local tabs */
   public registerProfile(profile: PlayerProfile, status: 'online' | 'in-match' = 'online'): void {
     this.localProfile = profile;
     this.localPresenceStatus = status;
+
+    if (!this.wsUrl) {
+      this.ensureAccountSubscriptions(profile.id);
+      if (this.cloudReady) {
+        this.publishCloudPresence(status);
+      }
+    }
+
     this.sendRaw({
       type: 'register',
       status,
@@ -317,6 +758,11 @@ export class CarromNetworkClient {
     this.localPresenceStatus = status;
     if (profile) this.localProfile = profile;
     const p = this.localProfile;
+
+    if (!this.wsUrl && this.cloudReady && p) {
+      this.publishCloudPresence(status);
+    }
+
     this.sendRaw({
       type: 'presence_update',
       status,
@@ -333,7 +779,7 @@ export class CarromNetworkClient {
     });
   }
 
-  /** Search real registered users on server / active tabs */
+  /** Search real registered users on custom server, cloud relay, or active tabs */
   public searchUsers(query: string): void {
     const clean = query.trim().toUpperCase();
     if (clean.length < 2) {
@@ -346,20 +792,66 @@ export class CarromNetworkClient {
       return;
     }
 
-    // BroadcastChannel discovery fallback for real open tabs
-    const matches: UserSearchResult[] = [];
+    // Merge real players from Cloud Relay presence directory + local browser tabs
+    const merged = new Map<string, UserSearchResult>();
     for (const peer of this.tabPeers.values()) {
+      merged.set(peer.id, peer);
+    }
+    for (const peer of this.cloudPeers.values()) {
+      merged.set(peer.id, {
+        id: peer.id,
+        tag: peer.tag,
+        name: peer.name,
+        avatar: peer.avatar,
+        level: peer.level,
+        trophies: peer.trophies,
+        status: peer.status,
+        statusDetail: peer.statusDetail,
+      });
+    }
+
+    const matches: UserSearchResult[] = [];
+    const strippedHash = clean.replace(/^#/, '');
+    for (const peer of merged.values()) {
       if (this.localProfile && peer.id === this.localProfile.id) continue;
       const fullTag = `${peer.name}#${peer.tag}`.toUpperCase();
       if (
         peer.name.toUpperCase().includes(clean) ||
         fullTag.includes(clean) ||
-        peer.tag === clean.replace(/^#/, '')
+        peer.tag === strippedHash
       ) {
         matches.push(peer);
       }
+      if (matches.length >= 25) break;
     }
+
+    matches.sort((a, b) => {
+      const rank = (s: UserSearchResult['status']) => (s === 'online' ? 0 : s === 'in-match' ? 1 : 2);
+      return rank(a.status) - rank(b.status);
+    });
     this.callbacks.onSearchResults?.(clean, matches);
+  }
+
+  private findKnownPeer(target: { targetId?: string; targetQuery?: string }): UserSearchResult | undefined {
+    const q = (target.targetQuery || '').trim().toUpperCase();
+    const strippedHash = q.replace(/^#/, '');
+    const matchFn = (u: UserSearchResult) =>
+      `${u.name}#${u.tag}`.toUpperCase() === q ||
+      u.name.toUpperCase() === q ||
+      (strippedHash.length === 4 && u.tag === strippedHash);
+
+    if (target.targetId) {
+      return this.cloudPeers.get(target.targetId) || this.tabPeers.get(target.targetId);
+    }
+    for (const u of this.cloudPeers.values()) {
+      if (this.localProfile && u.id === this.localProfile.id) continue;
+      if (matchFn(u)) return u;
+    }
+    for (const u of this.tabPeers.values()) {
+      if (this.localProfile && u.id === this.localProfile.id) continue;
+      if (matchFn(u)) return u;
+    }
+    return undefined;
   }
 
   /** Send a real friend request to another real user */
@@ -375,18 +867,12 @@ export class CarromNetworkClient {
       return;
     }
 
-    // Same-browser real tab delivery via BroadcastChannel
-    const q = (target.targetQuery || '').trim().toUpperCase();
-    const peer = target.targetId
-      ? this.tabPeers.get(target.targetId)
-      : Array.from(this.tabPeers.values()).find(
-          (u) => `${u.name}#${u.tag}`.toUpperCase() === q || u.name.toUpperCase() === q
-        );
-
+    const peer = this.findKnownPeer(target);
     if (!peer) {
-      this.callbacks.onFriendError?.(
-        'Player not found online. Connect both devices to the live Multiplayer Server (Settings) or open another tab.'
-      );
+      const msg = this.cloudReady
+        ? 'Player not found yet. Ask your friend to open Carrom Duo first and share their exact Name#Tag.'
+        : 'Player not found online. Make sure both devices are online and open in Carrom Duo.';
+      this.callbacks.onFriendError?.(msg);
       return;
     }
 
@@ -401,7 +887,17 @@ export class CarromNetworkClient {
       note: target.note || "Let's play Carrom Duo!",
       createdAt: Date.now(),
     };
-    this.sendRaw({ type: 'bc_friend_request', targetId: peer.id, request: req });
+
+    if (this.cloudReady) {
+      // Retained per-sender topic so friend receives it immediately OR next time they open the app
+      this.mqtt.publish(
+        `${MQTT_PREFIX}/req/${peer.id}/${this.localProfile.id}`,
+        JSON.stringify(req),
+        true
+      );
+    } else {
+      this.sendRaw({ type: 'bc_friend_request', targetId: peer.id, request: req });
+    }
     this.callbacks.onFriendRequestSent?.(peer.name, false);
   }
 
@@ -411,25 +907,43 @@ export class CarromNetworkClient {
       this.sendRaw({ type: 'friend_accept', requestId: req.id, fromId: req.fromId });
       return;
     }
+
+    const myFriendCard: FriendEntry = {
+      id: this.localProfile.id,
+      tag: this.localProfile.tag,
+      name: this.localProfile.name,
+      avatar: this.localProfile.avatar,
+      level: this.localProfile.level,
+      trophies: this.localProfile.trophies,
+      status: this.localPresenceStatus,
+      statusDetail: this.localPresenceStatus === 'in-match' ? 'In a Match' : 'Online Now',
+    };
+
+    if (this.cloudReady) {
+      // Clear incoming retained request & notify sender via retained accept topic
+      this.mqtt.publish(`${MQTT_PREFIX}/req/${this.localProfile.id}/${req.fromId}`, '', true);
+      this.mqtt.publish(
+        `${MQTT_PREFIX}/acc/${req.fromId}/${this.localProfile.id}`,
+        JSON.stringify(myFriendCard),
+        true
+      );
+      return;
+    }
+
     this.sendRaw({
       type: 'bc_friend_accept',
       targetId: req.fromId,
-      friend: {
-        id: this.localProfile.id,
-        tag: this.localProfile.tag,
-        name: this.localProfile.name,
-        avatar: this.localProfile.avatar,
-        level: this.localProfile.level,
-        trophies: this.localProfile.trophies,
-        status: 'online',
-        statusDetail: 'Online Now',
-      },
+      friend: myFriendCard,
     });
   }
 
   public declineFriendRequest(req: FriendRequest): void {
     if (this.wsReady) {
       this.sendRaw({ type: 'friend_decline', requestId: req.id, fromId: req.fromId });
+      return;
+    }
+    if (this.cloudReady && this.localProfile) {
+      this.mqtt.publish(`${MQTT_PREFIX}/req/${this.localProfile.id}/${req.fromId}`, '', true);
     }
   }
 
@@ -448,21 +962,49 @@ export class CarromNetworkClient {
     this.opponentIsBot = false;
     this.connected = false;
 
+    const isCrossDevice = this.wsReady || this.cloudReady;
     this.callbacks.onStatus?.(
-      this.wsReady
-        ? 'Searching live server for an online opponent...'
+      isCrossDevice
+        ? 'Searching online for a real opponent...'
         : 'Searching for an online opponent...'
     );
-    this.sendRaw({
-      type: 'match_search',
-      mode,
-      player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
-    });
+
+    if (this.wsReady) {
+      this.sendRaw({
+        type: 'match_search',
+        mode,
+        player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
+      });
+    } else if (this.cloudReady) {
+      const mmTopic = `${MQTT_PREFIX}/matchmaking/${mode}`;
+      this.subscribedMatchMode = mode;
+      this.mqtt.subscribe(mmTopic);
+      this.mqtt.publish(
+        mmTopic,
+        JSON.stringify({
+          type: 'match_search',
+          from: this.clientId,
+          mode,
+          player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
+        }),
+        false
+      );
+    } else {
+      this.sendRaw({
+        type: 'match_search',
+        mode,
+        player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
+      });
+    }
 
     // If no real human joins within the wait window, offer an AI opponent clearly labeled as a Bot
-    const waitMs = this.wsReady ? 4500 : 650;
+    const waitMs = isCrossDevice ? 4500 : 650;
     this.searchTimer = window.setTimeout(() => {
       if (this.connected) return;
+      if (this.subscribedMatchMode) {
+        this.mqtt.unsubscribe(`${MQTT_PREFIX}/matchmaking/${this.subscribedMatchMode}`);
+        this.subscribedMatchMode = null;
+      }
       this.localPlayer = 1;
       this.opponent = {
         name: 'SAKURA BOT',
@@ -489,18 +1031,35 @@ export class CarromNetworkClient {
     this.opponentReady = false;
     this.opponent = null;
 
-    this.sendRaw({
-      type: 'room_create',
-      code: this.roomCode,
-      mode,
-      player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
-    });
+    if (this.wsReady || this.wsUrl) {
+      this.sendRaw({
+        type: 'room_create',
+        code: this.roomCode,
+        mode,
+        player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
+      });
+    } else {
+      this.attachCloudRoom(this.roomCode, true);
+      if (this.cloudReady) {
+        this.publishRoomHostInfo(this.roomCode);
+      }
+      // Also announce over BroadcastChannel for same-browser tab play
+      this.sendRaw({
+        type: 'room_create',
+        code: this.roomCode,
+        mode,
+        player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
+      });
+    }
 
     this.callbacks.onRoomCreated?.(this.roomCode);
+    const connMode = this.getConnectionMode();
     this.callbacks.onStatus?.(
-      this.wsReady
-        ? `Room ${this.roomCode} live on server! Share this code with your friend.`
-        : `Room ${this.roomCode} ready! Connect both devices to the same server (or open another tab) to join.`
+      connMode === 'server' || connMode === 'cloud'
+        ? `Room ${this.roomCode} is live! Share this code with your friend.`
+        : connMode === 'connecting'
+          ? `Room ${this.roomCode} created — connecting online relay...`
+          : `Room ${this.roomCode} ready! Share with your friend once online (or open another tab).`
     );
     return this.roomCode;
   }
@@ -525,35 +1084,73 @@ export class CarromNetworkClient {
     this.opponentReady = false;
 
     this.callbacks.onStatus?.(`Connecting to room ${code}...`);
-    this.sendRaw({
+
+    const joinPayload = {
       type: 'room_join',
       code,
       player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
-    });
+    };
+
+    if (this.wsReady || this.wsUrl) {
+      this.sendRaw(joinPayload);
+    } else {
+      this.attachCloudRoom(code, false);
+      if (this.cloudReady) {
+        this.sendCloudRoomMessage(code, joinPayload);
+      } else if (this.canUseAutoCloudRelay()) {
+        // Trigger reconnect if cloud was offline
+        this.mqtt.connect();
+      }
+      // Also try BroadcastChannel for same-browser tabs
+      if (this.bc) {
+        try {
+          this.bc.postMessage({ ...joinPayload, from: this.clientId, roomCode: code });
+        } catch {
+          // ignore
+        }
+      }
+      // Retry join packet twice to absorb subscription/network latency
+      for (const delayMs of [1400, 3200]) {
+        const tid = window.setTimeout(() => {
+          if (!this.connected && this.roomCode === code && this.cloudReady) {
+            this.sendCloudRoomMessage(code, joinPayload);
+          }
+        }, delayMs);
+        this.joinRetryTimers.push(tid);
+      }
+    }
 
     // Timeout if host/server does not respond
+    const timeoutMs = this.wsReady ? 6000 : 9000;
     this.joinTimeoutTimer = window.setTimeout(() => {
       if (!this.connected && this.roomCode === code) {
-        const msg = this.wsReady
-          ? `Could not join room ${code}. Make sure the room is still open.`
-          : `Room ${code} not found. For cross-device play, connect both devices to the Multiplayer Server in Settings.`;
+        this.clearJoinRetryTimers();
+        const isOnline = this.wsReady || this.cloudReady;
+        const msg = isOnline
+          ? `Room ${code} not found. Make sure your friend has the room open and check the code.`
+          : `Could not reach online relay for room ${code}. Check your internet connection or set a custom server in Settings.`;
+        this.detachCloudRoom();
         this.roomCode = null;
         this.callbacks.onStatus?.(msg);
         this.callbacks.onRoomError?.(msg);
       }
-    }, 6000);
+    }, timeoutMs);
   }
 
   /** Send a real-time match invite with the active private room code to a real friend */
   public sendFriendInvite(friendId: string, mode: GameMode, profile: PlayerProfile): void {
     if (!this.roomCode) return;
-    this.sendRaw({
+    const payload = {
       type: 'friend_invite',
       targetId: friendId,
       code: this.roomCode,
       mode,
       player: { id: profile.id, name: profile.name, avatar: profile.avatar, level: profile.level },
-    });
+    };
+    if (!this.wsUrl && this.cloudReady) {
+      this.mqtt.publish(`${MQTT_PREFIX}/inbox/${friendId}`, JSON.stringify(payload), false);
+    }
+    this.sendRaw(payload);
   }
 
   public setReady(ready: boolean): void {
@@ -608,6 +1205,13 @@ export class CarromNetworkClient {
     this.sendRaw({ type: 'rematch_accept' });
   }
 
+  private clearJoinRetryTimers(): void {
+    for (const tid of this.joinRetryTimers) {
+      window.clearTimeout(tid);
+    }
+    this.joinRetryTimers = [];
+  }
+
   public cancel(): void {
     if (this.searchTimer !== null) {
       window.clearTimeout(this.searchTimer);
@@ -617,9 +1221,22 @@ export class CarromNetworkClient {
       window.clearTimeout(this.joinTimeoutTimer);
       this.joinTimeoutTimer = null;
     }
-    if (this.roomCode) {
-      this.sendRaw({ type: 'room_leave' });
+    this.clearJoinRetryTimers();
+
+    if (this.subscribedMatchMode) {
+      this.mqtt.unsubscribe(`${MQTT_PREFIX}/matchmaking/${this.subscribedMatchMode}`);
+      this.subscribedMatchMode = null;
     }
+
+    if (this.roomCode) {
+      const oldCode = this.roomCode;
+      this.sendRaw({ type: 'room_leave' });
+      if (!this.wsUrl && this.cloudReady && this.localPlayer === 1) {
+        this.mqtt.publish(`${MQTT_PREFIX}/room/${oldCode}/host`, '', true);
+      }
+      this.detachCloudRoom();
+    }
+
     this.roomCode = null;
     this.connected = false;
     this.localReady = false;
@@ -628,11 +1245,11 @@ export class CarromNetworkClient {
     this.opponentIsBot = false;
   }
 
-  private handleMessage(msg: Record<string, unknown>, transport: 'ws' | 'bc'): void {
+  private handleMessage(msg: Record<string, unknown>, transport: 'ws' | 'cloud' | 'bc'): void {
     const type = String(msg.type || '');
 
-    // Ignore duplicate BroadcastChannel messages if already connected to live server
-    if (transport === 'bc' && this.wsReady) return;
+    // Ignore duplicate BroadcastChannel messages if already connected via server or cloud relay
+    if (transport === 'bc' && (this.wsReady || this.cloudReady)) return;
 
     // ===== SOCIAL & PRESENCE MESSAGES =====
     if (type === 'social_sync') {
@@ -695,7 +1312,6 @@ export class CarromNetworkClient {
             status: msg.status === 'in-match' ? 'in-match' : 'online',
             statusDetail: msg.status === 'in-match' ? 'In a Match' : 'Online Now',
           });
-          // Reply with our presence so the other tab knows about us too
           if (this.localProfile) {
             this.bc?.postMessage({
               type: 'bc_peer_ack',
@@ -773,6 +1389,8 @@ export class CarromNetworkClient {
         window.clearTimeout(this.joinTimeoutTimer);
         this.joinTimeoutTimer = null;
       }
+      this.clearJoinRetryTimers();
+      this.detachCloudRoom();
       this.roomCode = null;
       this.connected = false;
       const errMsg = String(msg.message || 'Could not join room.');
@@ -802,7 +1420,7 @@ export class CarromNetworkClient {
       return;
     }
 
-    // Cross-tab matchmaking pairing
+    // Cloud / cross-tab matchmaking pairing
     if (type === 'match_search' && this.searchTimer !== null && !this.connected && this.localProfile) {
       const code = generateRoomCode();
       this.roomCode = code;
@@ -821,17 +1439,34 @@ export class CarromNetworkClient {
         isBot: false,
       };
 
-      this.sendRaw({
+      const acceptPayload = {
         type: 'match_accept',
+        targetClientId: String(msg.from || ''),
         code,
         mode: this.activeMode,
+        from: this.clientId,
         player: {
           id: this.localProfile.id,
           name: this.localProfile.name,
           avatar: this.localProfile.avatar,
           level: this.localProfile.level,
         },
-      });
+      };
+
+      if (transport === 'cloud') {
+        this.attachCloudRoom(code, true);
+        if (this.subscribedMatchMode) {
+          this.mqtt.publish(
+            `${MQTT_PREFIX}/matchmaking/${this.subscribedMatchMode}`,
+            JSON.stringify(acceptPayload),
+            false
+          );
+          this.mqtt.unsubscribe(`${MQTT_PREFIX}/matchmaking/${this.subscribedMatchMode}`);
+          this.subscribedMatchMode = null;
+        }
+      } else {
+        this.sendRaw(acceptPayload);
+      }
 
       this.callbacks.onMatchFound?.(1, this.opponent, this.activeMode, false);
       return;
@@ -853,6 +1488,13 @@ export class CarromNetworkClient {
         level: p?.level || 1,
         isBot: false,
       };
+      if (transport === 'cloud') {
+        if (this.subscribedMatchMode) {
+          this.mqtt.unsubscribe(`${MQTT_PREFIX}/matchmaking/${this.subscribedMatchMode}`);
+          this.subscribedMatchMode = null;
+        }
+        this.attachCloudRoom(this.roomCode, false);
+      }
       this.callbacks.onMatchFound?.(2, this.opponent, this.activeMode, false);
       return;
     }
@@ -860,6 +1502,12 @@ export class CarromNetworkClient {
     // Room join handshake (host receives room_join)
     if (type === 'room_join' && this.roomCode && msg.code === this.roomCode && this.localPlayer === 1 && this.localProfile) {
       const p = msg.player as { id?: string; name: string; avatar: string; level: number };
+      const alreadyConnectedSameGuest =
+        this.connected && this.opponent && (!p?.id || this.opponent.id === p.id);
+
+      // Ignore a 3rd player if a different guest is already connected
+      if (this.connected && !alreadyConnectedSameGuest) return;
+
       this.opponent = {
         id: p?.id,
         name: p?.name || 'FRIEND',
@@ -870,8 +1518,8 @@ export class CarromNetworkClient {
       this.connected = true;
       this.opponentIsBot = false;
 
-      if (transport === 'bc') {
-        this.sendRaw({
+      if (transport === 'bc' || transport === 'cloud') {
+        const welcomePayload = {
           type: 'room_welcome',
           code: this.roomCode,
           mode: this.activeMode,
@@ -881,18 +1529,27 @@ export class CarromNetworkClient {
             avatar: this.localProfile.avatar,
             level: this.localProfile.level,
           },
-        });
+        };
+        if (transport === 'cloud') {
+          this.sendCloudRoomMessage(this.roomCode, welcomePayload);
+        } else {
+          this.sendRaw(welcomePayload);
+        }
       }
-      this.callbacks.onRoomJoined?.(this.roomCode, 1, this.opponent);
+      if (!alreadyConnectedSameGuest) {
+        this.callbacks.onRoomJoined?.(this.roomCode, 1, this.opponent);
+      }
       return;
     }
 
     // Guest receives room_welcome from host/server
     if (type === 'room_welcome' && this.roomCode && msg.code === this.roomCode && this.localPlayer === 2) {
+      if (this.connected) return;
       if (this.joinTimeoutTimer !== null) {
         window.clearTimeout(this.joinTimeoutTimer);
         this.joinTimeoutTimer = null;
       }
+      this.clearJoinRetryTimers();
       const p = msg.player as { id?: string; name: string; avatar: string; level: number };
       this.activeMode = (msg.mode as GameMode) || 'classic';
       this.opponent = {
