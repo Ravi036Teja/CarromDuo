@@ -48,6 +48,7 @@ export interface NetworkCallbacks {
   onRoomJoined?: (code: string, localPlayer: PlayerId, opponent: OpponentInfo) => void;
   onRoomError?: (msg: string) => void;
   onOpponentReady?: (ready: boolean) => void;
+  onPrivateMatchStart?: (localPlayer: PlayerId, opponent: OpponentInfo, mode: GameMode) => void;
   onMatchFound?: (localPlayer: PlayerId, opponent: OpponentInfo, mode: GameMode, isBot: boolean) => void;
   onRemoteStrikerMove?: (x: number) => void;
   onRemoteShot?: (shot: ShotPacket) => void;
@@ -127,6 +128,7 @@ export class CarromNetworkClient {
   public localReady = false;
   public opponentReady = false;
   public opponent: OpponentInfo | null = null;
+  private privateMatchStarted = false;
 
   private searchTimer: number | null = null;
   private joinTimeoutTimer: number | null = null;
@@ -705,6 +707,7 @@ export class CarromNetworkClient {
         t === 'room_join' ||
         t === 'room_welcome' ||
         t === 'room_ready' ||
+        t === 'room_start' ||
         t === 'striker_move' ||
         t === 'shot' ||
         t === 'state_sync' ||
@@ -1159,13 +1162,36 @@ export class CarromNetworkClient {
     this.checkStartPrivateMatch();
   }
 
+  public startPrivateMatch(mode?: GameMode): boolean {
+    if (!this.connected || !this.opponent || this.privateMatchStarted) return false;
+    if (mode && mode !== 'practice') {
+      this.activeMode = mode;
+    }
+    this.privateMatchStarted = true;
+    this.sendRaw({ type: 'room_start', mode: this.activeMode });
+    this.callbacks.onPrivateMatchStart?.(
+      this.localPlayer,
+      this.opponent,
+      this.activeMode
+    );
+    return true;
+  }
+
   private checkStartPrivateMatch(): void {
-    if (this.connected && this.localReady && this.opponentReady && this.opponent) {
-      this.callbacks.onMatchFound?.(
+    if (
+      this.connected &&
+      this.localReady &&
+      this.opponentReady &&
+      this.opponent &&
+      !this.privateMatchStarted
+    ) {
+      this.privateMatchStarted = true;
+      // Broadcast room_start as well so both devices transition reliably even if a ready packet raced
+      this.sendRaw({ type: 'room_start', mode: this.activeMode });
+      this.callbacks.onPrivateMatchStart?.(
         this.localPlayer,
         this.opponent,
-        this.activeMode,
-        this.opponentIsBot
+        this.activeMode
       );
     }
   }
@@ -1241,6 +1267,7 @@ export class CarromNetworkClient {
     this.connected = false;
     this.localReady = false;
     this.opponentReady = false;
+    this.privateMatchStarted = false;
     this.opponent = null;
     this.opponentIsBot = false;
   }
@@ -1572,6 +1599,18 @@ export class CarromNetworkClient {
       this.opponentReady = Boolean(msg.ready);
       this.callbacks.onOpponentReady?.(this.opponentReady);
       this.checkStartPrivateMatch();
+    } else if (type === 'room_start') {
+      if (this.connected && this.opponent && !this.privateMatchStarted) {
+        if (msg.mode === 'classic' || msg.mode === 'freestyle') {
+          this.activeMode = msg.mode;
+        }
+        this.privateMatchStarted = true;
+        this.callbacks.onPrivateMatchStart?.(
+          this.localPlayer,
+          this.opponent,
+          this.activeMode
+        );
+      }
     } else if (type === 'striker_move') {
       this.callbacks.onRemoteStrikerMove?.(Number(msg.x));
     } else if (type === 'shot' && msg.shot) {
@@ -1588,6 +1627,10 @@ export class CarromNetworkClient {
       this.callbacks.onRematchStart?.();
     } else if (type === 'room_leave') {
       this.connected = false;
+      this.localReady = false;
+      this.opponentReady = false;
+      this.privateMatchStarted = false;
+      this.opponent = null;
       this.callbacks.onOpponentLeft?.();
     }
   }

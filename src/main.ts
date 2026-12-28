@@ -234,7 +234,12 @@ class CarromDuoGame {
       onRoomJoined: (code, localPlayer, opp) => {
         this.opponentInfo = opp;
         this.setText('fr-room-code', code);
-        this.setText('fr-status', `${opp.name} joined! Both tap READY to start.`);
+        this.setText(
+          'fr-status',
+          localPlayer === 1
+            ? `${opp.name} joined! Tap START GAME or both tap READY!`
+            : `Joined ${opp.name}'s room! Tap READY or wait for host to start.`
+        );
         this.audio.playChatPop();
         this.voice.setSessionActive(true, localPlayer === 1);
         this.updateFriendsLobbyUI();
@@ -244,7 +249,27 @@ class CarromDuoGame {
         this.updateFriendsLobbyUI();
       },
       onOpponentReady: (ready) => {
-        this.setText('fr-p2-ready', ready ? 'READY!' : 'NOT READY');
+        this.updateFriendsLobbyUI();
+        if (this.uiScreen === 'friends' && this.net.opponent) {
+          if (ready && !this.net.localReady) {
+            this.setText(
+              'fr-status',
+              this.net.localPlayer === 1
+                ? `${this.net.opponent.name} is READY! Tap START GAME or READY!`
+                : `${this.net.opponent.name} is READY! Tap READY to start!`
+            );
+          } else if (!ready) {
+            this.setText('fr-status', `${this.net.opponent.name} is not ready yet.`);
+          }
+        }
+      },
+      onPrivateMatchStart: (localPlayer, opp, mode) => {
+        this.opponentInfo = opp;
+        this.selectedMode = mode;
+        this.matchType = 'friends';
+        this.audio.playChatPop();
+        this.voice.setSessionActive(true, localPlayer === 1);
+        this.startMatch(mode, 'friends');
       },
       onMatchFound: (localPlayer, opp, mode, isBot) => {
         this.opponentInfo = opp;
@@ -927,12 +952,27 @@ class CarromDuoGame {
       }
     });
     document.getElementById('btn-fr-ready')?.addEventListener('click', () => {
+      if (!this.net.connected || !this.net.opponent) return;
+      this.audio.unlockAndStartBgm();
       this.audio.playClick();
       const next = !this.net.localReady;
       this.net.setReady(next);
-      this.setText('fr-p1-ready', next ? 'READY!' : 'NOT READY');
-      const btn = document.getElementById('btn-fr-ready');
-      if (btn) btn.textContent = next ? 'WAITING...' : 'READY!';
+      this.updateFriendsLobbyUI();
+      if (this.uiScreen === 'friends' && next && !this.net.opponentReady && this.net.opponent) {
+        this.setText(
+          'fr-status',
+          this.net.localPlayer === 1
+            ? `You are READY! Waiting for ${this.net.opponent.name} — or tap START GAME now.`
+            : `You are READY! Waiting for ${this.net.opponent.name} to ready up or start.`
+        );
+      }
+    });
+    document.getElementById('btn-fr-start')?.addEventListener('click', () => {
+      if (!this.net.connected || !this.net.opponent || this.net.localPlayer !== 1) return;
+      this.audio.unlockAndStartBgm();
+      this.audio.playClick();
+      const mode = this.selectedMode === 'practice' ? 'classic' : this.selectedMode;
+      this.net.startPrivateMatch(mode);
     });
 
     // 3. GAMEPLAY CONTROLS
@@ -2083,26 +2123,57 @@ class CarromDuoGame {
     const p1Img = document.getElementById('fr-p1-avatar') as HTMLImageElement;
     if (p1Img) p1Img.src = this.settings.profile.avatar;
 
-    const readyBtn = document.getElementById('btn-fr-ready') as HTMLButtonElement;
+    const p1ReadyEl = document.getElementById('fr-p1-ready');
+    const p2ReadyEl = document.getElementById('fr-p2-ready');
+    const readyBtn = document.getElementById('btn-fr-ready') as HTMLButtonElement | null;
+    const startBtn = document.getElementById('btn-fr-start') as HTMLButtonElement | null;
     const p2Box = document.getElementById('fr-p2-box')!;
 
     if (this.net.connected && this.net.opponent) {
       p2Box.className = 'vs-avatar-box';
       p2Box.innerHTML = `<img src="${this.net.opponent.avatar}" alt="${this.net.opponent.name}"><span class="lvl-star">${this.net.opponent.level}</span>`;
       this.setText('fr-p2-name', this.net.opponent.name);
-      this.setText('fr-p2-ready', this.net.opponentReady ? 'READY!' : 'JOINED');
+
+      if (p1ReadyEl) {
+        p1ReadyEl.textContent = this.net.localReady ? 'READY!' : 'NOT READY';
+        p1ReadyEl.classList.toggle('ready', this.net.localReady);
+      }
+      if (p2ReadyEl) {
+        p2ReadyEl.textContent = this.net.opponentReady ? 'READY!' : 'JOINED';
+        p2ReadyEl.classList.toggle('ready', this.net.opponentReady);
+      }
       if (readyBtn) {
         readyBtn.disabled = false;
-        readyBtn.textContent = this.net.localReady ? 'WAITING...' : 'READY!';
+        readyBtn.classList.toggle('is-ready', this.net.localReady);
+        readyBtn.textContent = this.net.localReady ? '✓ READY' : 'READY!';
+      }
+      if (startBtn) {
+        startBtn.classList.remove('hidden');
+        const isHost = this.net.localPlayer === 1;
+        startBtn.disabled = !isHost;
+        startBtn.textContent = isHost ? '▶ START GAME' : 'WAITING HOST...';
       }
     } else {
       p2Box.className = 'vs-avatar-box mystery';
       p2Box.innerHTML = '?';
       this.setText('fr-p2-name', 'WAITING...');
-      this.setText('fr-p2-ready', 'INVITE FRIEND');
+      if (p1ReadyEl) {
+        p1ReadyEl.textContent = 'HOSTING';
+        p1ReadyEl.classList.remove('ready');
+      }
+      if (p2ReadyEl) {
+        p2ReadyEl.textContent = 'INVITE FRIEND';
+        p2ReadyEl.classList.remove('ready');
+      }
       if (readyBtn) {
         readyBtn.disabled = true;
+        readyBtn.classList.remove('is-ready');
         readyBtn.textContent = 'READY!';
+      }
+      if (startBtn) {
+        startBtn.classList.add('hidden');
+        startBtn.disabled = true;
+        startBtn.textContent = '▶ START GAME';
       }
     }
   }
