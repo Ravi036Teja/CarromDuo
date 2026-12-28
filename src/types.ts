@@ -111,6 +111,8 @@ export interface RulesState {
 }
 
 export interface PlayerProfile {
+  id: string;
+  tag: string;
   name: string;
   avatar: string;
   level: number;
@@ -124,9 +126,11 @@ export interface PlayerProfile {
   unlockedStrikers: StrikerSkin[];
   unlockedCoinSets: CoinSetId[];
   dailyClaimedDate: string;
+  initialized?: boolean;
 }
 
 export interface OpponentInfo {
+  id?: string;
   name: string;
   avatar: string;
   level: number;
@@ -137,6 +141,7 @@ export type FriendStatus = 'online' | 'in-match' | 'offline';
 
 export interface FriendEntry {
   id: string;
+  tag?: string;
   name: string;
   avatar: string;
   level: number;
@@ -147,11 +152,25 @@ export interface FriendEntry {
 
 export interface FriendRequest {
   id: string;
+  fromId: string;
+  tag?: string;
   name: string;
   avatar: string;
   level: number;
   trophies: number;
   note?: string;
+  createdAt?: number;
+}
+
+export interface MatchInvite {
+  id: string;
+  fromId: string;
+  fromName: string;
+  fromAvatar: string;
+  fromLevel: number;
+  roomCode: string;
+  mode: GameMode;
+  ts: number;
 }
 
 export interface SavedSettings {
@@ -164,6 +183,7 @@ export interface SavedSettings {
   p1Wins: number;
   p2Wins: number;
   bestFreestyle: number;
+  wsServerUrl?: string;
   profile: PlayerProfile;
   friends: FriendEntry[];
   friendRequests: FriendRequest[];
@@ -216,5 +236,6 @@ declare global {
   interface Window {
     game?: GameHandle;
     CARROM_WS_URL?: string;
+    CARROM_ICE_SERVERS?: RTCIceServer[];
   }
 }

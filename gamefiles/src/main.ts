@@ -1,4 +1,4 @@
-import { loadState, saveState } from '@pillowfort/web-kit/platform';
+import { loadState, registerAutoSave, saveState } from '@pillowfort/web-kit/platform';
 import { computeAiShot, AiShotPlan } from './ai';
 import { CarromAudio } from './audio';
 import {
@@ -8,15 +8,14 @@ import {
   getStrikerDef,
 } from './cosmetics';
 import {
-  DEFAULT_FRIENDS,
-  DEFAULT_FRIEND_REQUESTS,
-  SUGGESTED_PLAYERS,
+  createFreshProfile,
   escapeHtml,
+  generateUniqueAccountId,
+  generateUniqueTag,
   getFriendTag,
-  normalizeFriendName,
   sortFriendsByStatus,
 } from './friends';
-import { CarromNetworkClient, ShotPacket, StateSyncPacket } from './network';
+import { CarromNetworkClient, ShotPacket, StateSyncPacket, UserSearchResult } from './network';
 import {
   CarromPhysicsWorld,
   DEFAULT_PHYSICS_CONFIG,
@@ -33,6 +32,7 @@ import {
   FriendRequest,
   GameMode,
   GameScreen,
+  MatchInvite,
   MatchType,
   OpponentInfo,
   PieceKind,
@@ -45,42 +45,39 @@ import {
 } from './types';
 import { CarromVoiceChat, VoiceStateSnapshot } from './voice';
 
-const DEFAULT_PROFILE: PlayerProfile = {
-  name: 'SAKURA_DUO',
-  avatar: 'assets/avatar_boy.png',
-  level: 24,
-  xp: 1400,
-  xpToNext: 2200,
-  coins: 3500,
-  gems: 80,
-  trophies: 1420,
-  strikerSkin: 'sakura-pearl',
-  coinSet: 'sakura-blossom',
-  unlockedStrikers: ['sakura-pearl'],
-  unlockedCoinSets: ['sakura-blossom'],
-  dailyClaimedDate: '',
-};
+const STORAGE_KEY = 'carrom_duo_v3';
 
-const DEFAULT_SETTINGS: SavedSettings = {
-  aimGuide: true,
-  sfxMuted: false,
-  musicEnabled: true,
-  musicVolume: 0.65,
-  lastMode: 'classic',
-  p1Wins: 0,
-  p2Wins: 0,
-  bestFreestyle: 0,
-  profile: { ...DEFAULT_PROFILE },
-  friends: DEFAULT_FRIENDS.map((f) => ({ ...f })),
-  friendRequests: DEFAULT_FRIEND_REQUESTS.map((r) => ({ ...r })),
-};
+function createDefaultSettings(): SavedSettings {
+  return {
+    aimGuide: true,
+    sfxMuted: false,
+    musicEnabled: true,
+    musicVolume: 0.65,
+    lastMode: 'classic',
+    p1Wins: 0,
+    p2Wins: 0,
+    bestFreestyle: 0,
+    wsServerUrl: '',
+    profile: createFreshProfile(),
+    friends: [],
+    friendRequests: [],
+  };
+}
 
 function getLeagueName(trophies: number): string {
   if (trophies >= 2200) return 'SAKURA MASTER';
   if (trophies >= 1700) return 'GRAND LEAGUE I';
-  if (trophies >= 1350) return 'PRO LEAGUE III';
-  if (trophies >= 900) return 'SILVER LEAGUE II';
-  return 'BRONZE LEAGUE I';
+  if (trophies >= 1200) return 'PRO LEAGUE III';
+  if (trophies >= 600) return 'SILVER LEAGUE II';
+  if (trophies >= 200) return 'BRONZE LEAGUE I';
+  return 'ROOKIE LEAGUE';
+}
+
+function getMatchStake(matchType: MatchType): number {
+  if (matchType === 'online') return 500;
+  if (matchType === 'friends') return 500;
+  if (matchType === 'ai') return 250;
+  return 0;
 }
 
 function formatNum(n: number): string {
@@ -96,14 +93,7 @@ class CarromDuoGame {
   private net: CarromNetworkClient;
   private voice: CarromVoiceChat;
   private rules: RulesState;
-  private settings: SavedSettings = {
-    ...DEFAULT_SETTINGS,
-    profile: {
-      ...DEFAULT_PROFILE,
-      unlockedStrikers: [...DEFAULT_PROFILE.unlockedStrikers],
-      unlockedCoinSets: [...DEFAULT_PROFILE.unlockedCoinSets],
-    },
-  };
+  private settings: SavedSettings = createDefaultSettings();
 
   private uiScreen: UiScreen = 'title';
   private selectedMode: GameMode = 'classic';
@@ -117,9 +107,11 @@ class CarromDuoGame {
   private shopPreviewCoinSet: CoinSetId = 'sakura-blossom';
   private shopFeedback: { text: string; tone: '' | 'ok' | 'err' } = { text: '', tone: '' };
 
-  // Friends List UI state
+  // Friends List UI state (real users only)
   private friendsTab: 'friends' | 'requests' | 'add' = 'friends';
   private friendsSearchQuery = '';
+  private userSearchQuery = '';
+  private userSearchResults: UserSearchResult[] = [];
   private friendsFeedback: { text: string; tone: '' | 'ok' | 'err' } = { text: '', tone: '' };
 
   private accumulator = 0;
@@ -175,6 +167,7 @@ class CarromDuoGame {
   private chatDrawer: HTMLElement;
   private infoModal: HTMLElement;
   private modalCard: HTMLElement;
+  private leaveModal: HTMLElement;
   private powerFill: HTMLElement;
 
   constructor() {
@@ -191,6 +184,7 @@ class CarromDuoGame {
     this.chatDrawer = document.getElementById('chat-drawer') as HTMLElement;
     this.infoModal = document.getElementById('info-modal') as HTMLElement;
     this.modalCard = document.getElementById('modal-card') as HTMLElement;
+    this.leaveModal = document.getElementById('leave-match-modal') as HTMLElement;
     this.powerFill = document.getElementById('power-fill') as HTMLElement;
 
     this.world = new CarromPhysicsWorld(DEFAULT_PHYSICS_CONFIG);
@@ -198,9 +192,9 @@ class CarromDuoGame {
     this.renderer = new CarromRenderer(this.canvas);
     this.previewRenderer = new CarromRenderer(this.previewCanvas);
     this.audio = new CarromAudio({
-      sfxMuted: DEFAULT_SETTINGS.sfxMuted,
-      musicEnabled: DEFAULT_SETTINGS.musicEnabled,
-      musicVolume: DEFAULT_SETTINGS.musicVolume,
+      sfxMuted: this.settings.sfxMuted,
+      musicEnabled: this.settings.musicEnabled,
+      musicVolume: this.settings.musicVolume,
     });
     this.rules = createInitialRulesState('classic');
 
@@ -219,6 +213,8 @@ class CarromDuoGame {
           this.showBanner(msg, isErr ? 'foul' : 'info');
         } else if (this.uiScreen === 'friends') {
           this.setText('fr-status', msg);
+        } else {
+          this.showSocialToast(isErr ? 'Voice Notice' : 'Voice Chat', msg);
         }
       },
     });
@@ -227,6 +223,9 @@ class CarromDuoGame {
       onStatus: (msg) => {
         this.setText('mm-status', msg);
         this.setText('fr-status', msg);
+      },
+      onConnectionChange: (mode) => {
+        this.updateConnectionPills(mode);
       },
       onRoomCreated: (code) => {
         this.setText('fr-room-code', code);
@@ -240,6 +239,10 @@ class CarromDuoGame {
         this.voice.setSessionActive(true, localPlayer === 1);
         this.updateFriendsLobbyUI();
       },
+      onRoomError: (msg) => {
+        this.setText('fr-status', msg);
+        this.updateFriendsLobbyUI();
+      },
       onOpponentReady: (ready) => {
         this.setText('fr-p2-ready', ready ? 'READY!' : 'NOT READY');
       },
@@ -247,7 +250,7 @@ class CarromDuoGame {
         this.opponentInfo = opp;
         this.selectedMode = mode;
         this.mmFoundPending = true;
-        this.mmCountdown = 0.35;
+        this.mmCountdown = 0.2;
         this.audio.playChatPop();
         if (!isBot) {
           this.voice.setSessionActive(true, localPlayer === 1);
@@ -268,7 +271,6 @@ class CarromDuoGame {
         this.applyStateSync(sync);
       },
       onChat: (sender, text) => {
-        // Only display quick chat sent by real human peers
         if (this.net.opponentIsBot) return;
         this.showChatBubble(sender, text);
       },
@@ -296,6 +298,102 @@ class CarromDuoGame {
           this.updateFriendsLobbyUI();
         }
       },
+      // Real-time social sync & notifications
+      onSocialSync: (friends, requests) => {
+        this.settings.friends = friends;
+        this.settings.friendRequests = requests;
+        this.persistSettings();
+        this.updateFriendsBadge();
+        if (this.uiScreen === 'friends-list') {
+          this.renderFriendsListScreen();
+        }
+      },
+      onPresenceUpdate: (friend) => {
+        const idx = this.settings.friends.findIndex((f) => f.id === friend.id);
+        if (idx >= 0) {
+          this.settings.friends[idx] = { ...this.settings.friends[idx], ...friend };
+          if (this.uiScreen === 'friends-list' && this.friendsTab === 'friends') {
+            this.renderFriendsListScreen();
+          }
+        }
+      },
+      onSearchResults: (query, users) => {
+        this.userSearchQuery = query;
+        this.userSearchResults = users;
+        if (users.length === 0 && query.length >= 2) {
+          this.friendsFeedback = {
+            text: `No real players found for "${query}". Ask your friend for their exact Name#Tag!`,
+            tone: '',
+          };
+        } else {
+          this.friendsFeedback = { text: '', tone: '' };
+        }
+        if (this.uiScreen === 'friends-list' && this.friendsTab === 'add') {
+          this.renderFriendsListScreen();
+        }
+      },
+      onFriendRequestReceived: (req) => {
+        const exists = this.settings.friendRequests.some(
+          (r) => r.fromId === req.fromId || r.id === req.id
+        );
+        if (!exists) {
+          this.settings.friendRequests.unshift(req);
+          this.persistSettings();
+        }
+        this.audio.playChatPop();
+        this.updateFriendsBadge();
+        if (this.uiScreen === 'friends-list') {
+          this.renderFriendsListScreen();
+        }
+        this.showSocialToast(
+          'New Friend Request!',
+          `${req.name} wants to be friends.`,
+          [
+            {
+              label: 'VIEW',
+              primary: true,
+              onClick: () => {
+                this.friendsTab = 'requests';
+                this.showScreen('friends-list');
+                this.renderFriendsListScreen();
+              },
+            },
+          ]
+        );
+      },
+      onFriendRequestSent: (targetName, autoAccepted) => {
+        this.audio.playVictory();
+        this.friendsFeedback = {
+          text: autoAccepted
+            ? `${targetName} is now your friend!`
+            : `Friend request sent to ${targetName}!`,
+          tone: 'ok',
+        };
+        if (this.uiScreen === 'friends-list') {
+          this.renderFriendsListScreen();
+        }
+      },
+      onFriendRequestAccepted: (friend) => {
+        if (!this.settings.friends.some((f) => f.id === friend.id)) {
+          this.settings.friends.push(friend);
+          this.persistSettings();
+        }
+        this.audio.playVictory();
+        this.updateFriendsBadge();
+        if (this.uiScreen === 'friends-list') {
+          this.renderFriendsListScreen();
+        }
+        this.showSocialToast('Friend Request Accepted!', `${friend.name} is now in your Friends list.`);
+      },
+      onFriendError: (msg) => {
+        this.friendsFeedback = { text: msg, tone: 'err' };
+        if (this.uiScreen === 'friends-list') {
+          this.renderFriendsListScreen();
+        }
+      },
+      onFriendInviteReceived: (invite) => {
+        this.handleIncomingMatchInvite(invite);
+      },
     });
 
     this.bindUI();
@@ -306,6 +404,7 @@ class CarromDuoGame {
 
     this.updateProfileUI();
     this.updateFriendsBadge();
+    this.updateConnectionPills(this.net.getConnectionMode());
     this.updateVoiceUI(this.voice.getSnapshot());
     this.registerWindowHandle();
     this.initAsync();
@@ -317,6 +416,90 @@ class CarromDuoGame {
   private setText(id: string, val: string): void {
     const el = document.getElementById(id);
     if (el) el.textContent = val;
+  }
+
+  private updateConnectionPills(mode: 'server' | 'connecting' | 'local-tab'): void {
+    const label =
+      mode === 'server'
+        ? '🟢 Live Server Connected'
+        : mode === 'connecting'
+          ? '🟡 Connecting to Server...'
+          : '🟣 Local Tab Relay • Tap for Server';
+    for (const id of ['fr-conn-pill', 'fl-conn-pill']) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      el.textContent = label;
+      el.className = `conn-pill ${mode === 'server' ? 'server' : mode === 'connecting' ? 'connecting' : ''}`;
+    }
+  }
+
+  private showSocialToast(
+    title: string,
+    message: string,
+    actions: Array<{ label: string; primary?: boolean; onClick: () => void }> = []
+  ): void {
+    const container = document.getElementById('social-toast-layer');
+    if (!container) return;
+
+    const toast = document.createElement('div');
+    toast.className = 'social-toast';
+    toast.innerHTML = `
+      <div class="social-toast-copy">
+        <strong>${escapeHtml(title)}</strong>
+        <span>${escapeHtml(message)}</span>
+      </div>
+      <div class="social-toast-actions"></div>
+    `;
+    const actionsEl = toast.querySelector('.social-toast-actions')!;
+    const dismiss = () => {
+      toast.remove();
+    };
+
+    for (const act of actions) {
+      const btn = document.createElement('button');
+      btn.className = act.primary ? 'accept-req-btn' : 'ghost-icon-btn';
+      btn.textContent = act.label;
+      btn.addEventListener('click', () => {
+        dismiss();
+        act.onClick();
+      });
+      actionsEl.appendChild(btn);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'ghost-icon-btn';
+    closeBtn.textContent = '✕';
+    closeBtn.setAttribute('aria-label', 'Dismiss');
+    closeBtn.addEventListener('click', dismiss);
+    actionsEl.appendChild(closeBtn);
+
+    container.appendChild(toast);
+    window.setTimeout(() => {
+      if (toast.isConnected) toast.remove();
+    }, 8500);
+  }
+
+  private handleIncomingMatchInvite(invite: MatchInvite): void {
+    this.audio.playChatPop();
+    this.showSocialToast(
+      `Match Invite from ${invite.fromName}`,
+      `${invite.mode.toUpperCase()} • Room ${invite.roomCode}`,
+      [
+        {
+          label: 'JOIN',
+          primary: true,
+          onClick: () => {
+            this.audio.unlockAndStartBgm();
+            this.matchType = 'friends';
+            this.selectedMode = invite.mode;
+            this.showScreen('friends');
+            const inp = document.getElementById('fr-join-input') as HTMLInputElement | null;
+            if (inp) inp.value = invite.roomCode;
+            this.net.joinRoom(invite.roomCode, this.settings.profile);
+          },
+        },
+      ]
+    );
   }
 
   private migrateStrikerId(raw: unknown): StrikerSkin {
@@ -334,78 +517,116 @@ class CarromDuoGame {
   private async initAsync(): Promise<void> {
     await this.audio.preload();
     try {
-      const loaded = await loadState<Partial<SavedSettings>>('carrom_duo_v2', DEFAULT_SETTINGS);
-      const rawProf: Partial<PlayerProfile> = loaded.profile || {};
-      const strikerSkin = this.migrateStrikerId(rawProf.strikerSkin);
-      const coinSet = this.migrateCoinSetId(rawProf.coinSet);
+      const loaded = await loadState<Partial<SavedSettings> | null>(STORAGE_KEY, null);
+      const defaults = createDefaultSettings();
 
-      const rawStrikers = Array.isArray(rawProf.unlockedStrikers)
-        ? rawProf.unlockedStrikers.map((id) => this.migrateStrikerId(id))
-        : [];
-      const unlockedStrikers = Array.from(
-        new Set<StrikerSkin>(['sakura-pearl', strikerSkin, ...rawStrikers])
-      );
+      if (!loaded || typeof loaded !== 'object' || !loaded.profile || !loaded.profile.id) {
+        // Brand-new player/device: start fresh at Level 1 with unique ID & tag!
+        this.settings = defaults;
+        this.persistSettings();
+      } else {
+        const rawProf: Partial<PlayerProfile> = loaded.profile;
+        const freshFallback = createFreshProfile();
+        const strikerSkin = this.migrateStrikerId(rawProf.strikerSkin);
+        const coinSet = this.migrateCoinSetId(rawProf.coinSet);
 
-      const rawCoinSets = Array.isArray(rawProf.unlockedCoinSets)
-        ? rawProf.unlockedCoinSets.map((id) => this.migrateCoinSetId(id))
-        : [];
-      const unlockedCoinSets = Array.from(
-        new Set<CoinSetId>(['sakura-blossom', coinSet, ...rawCoinSets])
-      );
+        const rawStrikers = Array.isArray(rawProf.unlockedStrikers)
+          ? rawProf.unlockedStrikers.map((id) => this.migrateStrikerId(id))
+          : [];
+        const unlockedStrikers = Array.from(
+          new Set<StrikerSkin>(['sakura-pearl', strikerSkin, ...rawStrikers])
+        );
 
-      const legacyMuted = typeof loaded.muted === 'boolean' ? loaded.muted : false;
-      const sfxMuted = typeof loaded.sfxMuted === 'boolean' ? loaded.sfxMuted : legacyMuted;
-      const musicEnabled =
-        typeof loaded.musicEnabled === 'boolean' ? loaded.musicEnabled : !legacyMuted;
-      const musicVolume =
-        typeof loaded.musicVolume === 'number' && Number.isFinite(loaded.musicVolume)
-          ? Math.min(1, Math.max(0, loaded.musicVolume))
-          : DEFAULT_SETTINGS.musicVolume;
+        const rawCoinSets = Array.isArray(rawProf.unlockedCoinSets)
+          ? rawProf.unlockedCoinSets.map((id) => this.migrateCoinSetId(id))
+          : [];
+        const unlockedCoinSets = Array.from(
+          new Set<CoinSetId>(['sakura-blossom', coinSet, ...rawCoinSets])
+        );
 
-      const loadedFriends = Array.isArray(loaded.friends)
-        ? loaded.friends.filter((f): f is FriendEntry => Boolean(f && typeof f.name === 'string'))
-        : DEFAULT_FRIENDS.map((f) => ({ ...f }));
-      const loadedRequests = Array.isArray(loaded.friendRequests)
-        ? loaded.friendRequests.filter((r): r is FriendRequest => Boolean(r && typeof r.name === 'string'))
-        : DEFAULT_FRIEND_REQUESTS.map((r) => ({ ...r }));
+        const legacyMuted = typeof loaded.muted === 'boolean' ? loaded.muted : false;
+        const sfxMuted = typeof loaded.sfxMuted === 'boolean' ? loaded.sfxMuted : legacyMuted;
+        const musicEnabled =
+          typeof loaded.musicEnabled === 'boolean' ? loaded.musicEnabled : !legacyMuted;
+        const musicVolume =
+          typeof loaded.musicVolume === 'number' && Number.isFinite(loaded.musicVolume)
+            ? Math.min(1, Math.max(0, loaded.musicVolume))
+            : defaults.musicVolume;
 
-      this.settings = {
-        ...DEFAULT_SETTINGS,
-        ...loaded,
-        sfxMuted,
-        musicEnabled,
-        musicVolume,
-        friends: loadedFriends,
-        friendRequests: loadedRequests,
-        profile: {
-          ...DEFAULT_PROFILE,
-          ...rawProf,
-          coins: Number.isFinite(rawProf.coins) ? Math.max(0, Number(rawProf.coins)) : DEFAULT_PROFILE.coins,
-          gems: Number.isFinite(rawProf.gems) ? Math.max(0, Number(rawProf.gems)) : DEFAULT_PROFILE.gems,
-          strikerSkin,
-          coinSet,
-          unlockedStrikers,
-          unlockedCoinSets,
-        },
-      };
-      this.shopPreviewStriker = strikerSkin;
-      this.shopPreviewCoinSet = coinSet;
+        const loadedFriends = Array.isArray(loaded.friends)
+          ? loaded.friends.filter((f): f is FriendEntry => Boolean(f && typeof f.id === 'string' && typeof f.name === 'string'))
+          : [];
+        const loadedRequests = Array.isArray(loaded.friendRequests)
+          ? loaded.friendRequests.filter((r): r is FriendRequest => Boolean(r && typeof r.id === 'string' && typeof r.name === 'string'))
+          : [];
+
+        const tag =
+          typeof rawProf.tag === 'string' && /^[0-9]{4}$/.test(rawProf.tag)
+            ? rawProf.tag
+            : generateUniqueTag();
+        const id =
+          typeof rawProf.id === 'string' && rawProf.id.length >= 6
+            ? rawProf.id
+            : generateUniqueAccountId();
+
+        this.settings = {
+          ...defaults,
+          ...loaded,
+          sfxMuted,
+          musicEnabled,
+          musicVolume,
+          wsServerUrl: typeof loaded.wsServerUrl === 'string' ? loaded.wsServerUrl : '',
+          friends: loadedFriends,
+          friendRequests: loadedRequests,
+          profile: {
+            ...freshFallback,
+            ...rawProf,
+            id,
+            tag,
+            name:
+              typeof rawProf.name === 'string' && rawProf.name.trim().length > 0
+                ? rawProf.name.trim().toUpperCase().slice(0, 12)
+                : `PLAYER_${tag}`,
+            level: Number.isFinite(rawProf.level) ? Math.max(1, Math.floor(Number(rawProf.level))) : 1,
+            xp: Number.isFinite(rawProf.xp) ? Math.max(0, Math.floor(Number(rawProf.xp))) : 0,
+            xpToNext: Number.isFinite(rawProf.xpToNext) && Number(rawProf.xpToNext) > 0 ? Math.floor(Number(rawProf.xpToNext)) : 500,
+            coins: Number.isFinite(rawProf.coins) ? Math.max(0, Math.floor(Number(rawProf.coins))) : freshFallback.coins,
+            gems: Number.isFinite(rawProf.gems) ? Math.max(0, Math.floor(Number(rawProf.gems))) : freshFallback.gems,
+            trophies: Number.isFinite(rawProf.trophies) ? Math.max(0, Math.floor(Number(rawProf.trophies))) : 0,
+            strikerSkin,
+            coinSet,
+            unlockedStrikers,
+            unlockedCoinSets,
+          },
+        };
+      }
+
+      this.shopPreviewStriker = this.settings.profile.strikerSkin;
+      this.shopPreviewCoinSet = this.settings.profile.coinSet;
       this.selectedMode = this.settings.lastMode || 'classic';
       this.audio.applySettings({
         sfxMuted: this.settings.sfxMuted,
         musicEnabled: this.settings.musicEnabled,
         musicVolume: this.settings.musicVolume,
       });
+
+      if (this.settings.wsServerUrl && !this.net.getActiveServerUrl()) {
+        this.net.setCustomServerUrl(this.settings.wsServerUrl);
+      }
+      this.net.registerProfile(this.settings.profile, 'online');
+
+      registerAutoSave(() => this.settings, { key: STORAGE_KEY, intervalMs: 15000 });
+
       this.updateProfileUI();
       this.updateToggleLabels();
       this.updateFriendsBadge();
     } catch {
-      // keep defaults
+      this.net.registerProfile(this.settings.profile, 'online');
     }
   }
 
   private persistSettings(): void {
-    saveState('carrom_duo_v2', this.settings).catch(() => {});
+    saveState(STORAGE_KEY, this.settings).catch(() => {});
   }
 
   private handleResize(): void {
@@ -440,11 +661,61 @@ class CarromDuoGame {
     this.friendsListScreen.classList.toggle('hidden', next !== 'friends-list');
     this.gameoverScreen.classList.toggle('hidden', next !== 'gameover');
     this.chatDrawer.classList.add('hidden');
+    this.leaveModal.classList.add('hidden');
     if (!isPlaying) {
       this.clearChatBubbles();
     }
     this.updateVoiceUI(this.voice.getSnapshot());
     this.handleResize();
+  }
+
+  private isLeaveModalOpen(): boolean {
+    return !this.leaveModal.classList.contains('hidden');
+  }
+
+  private openLeaveMatchModal(): void {
+    this.chatDrawer.classList.add('hidden');
+    // Cancel any active aim/slide drag cleanly so the striker doesn't stick
+    this.aim.dragging = false;
+    this.aim.valid = false;
+    this.aim.power = 0;
+    this.dragMode = 'none';
+    this.activePointerId = null;
+    this.powerFill.style.height = '0%';
+
+    let msg = 'Leaving now will end your current match and lose your progress.';
+    if (this.matchType === 'online' || this.matchType === 'friends') {
+      if (this.net.connected && !this.net.opponentIsBot) {
+        msg = 'Leaving an active online match will disconnect you from your opponent and forfeit the match.';
+      } else {
+        msg = 'Leaving now will forfeit your current match and lose your progress.';
+      }
+    } else if (this.matchType === 'ai') {
+      msg = 'Leaving now will forfeit your match against Sakura Bot and lose your progress.';
+    } else if (this.matchType === 'local') {
+      msg = 'Leaving now will end this Pass & Play match and lose your current board progress.';
+    }
+
+    this.setText('leave-modal-msg', msg);
+    this.leaveModal.classList.remove('hidden');
+  }
+
+  private closeLeaveMatchModal(): void {
+    this.leaveModal.classList.add('hidden');
+  }
+
+  private exitMatchToHome(): void {
+    this.closeLeaveMatchModal();
+    this.aim.dragging = false;
+    this.aim.valid = false;
+    this.aim.power = 0;
+    this.dragMode = 'none';
+    this.activePointerId = null;
+    this.powerFill.style.height = '0%';
+    this.voice.stop();
+    this.net.cancel();
+    this.net.updatePresence('online', this.settings.profile);
+    this.showScreen('title');
   }
 
   private bindUI(): void {
@@ -648,9 +919,29 @@ class CarromDuoGame {
     // 3. GAMEPLAY CONTROLS
     document.getElementById('btn-game-menu')?.addEventListener('click', () => {
       this.audio.playClick();
-      this.voice.stop();
-      this.net.cancel();
-      this.showScreen('title');
+      const isMatchInProgress =
+        this.uiScreen === 'playing' &&
+        !this.rules.winner &&
+        this.rules.mode !== 'practice' &&
+        this.matchType !== 'practice';
+      if (isMatchInProgress) {
+        this.openLeaveMatchModal();
+      } else {
+        this.exitMatchToHome();
+      }
+    });
+    const stayInMatch = () => {
+      this.audio.playClick();
+      this.closeLeaveMatchModal();
+    };
+    document.getElementById('btn-leave-stay')?.addEventListener('click', stayInMatch);
+    document.getElementById('btn-leave-close')?.addEventListener('click', stayInMatch);
+    this.leaveModal.addEventListener('click', (e) => {
+      if (e.target === this.leaveModal) stayInMatch();
+    });
+    document.getElementById('btn-leave-confirm')?.addEventListener('click', () => {
+      this.audio.playClick();
+      this.exitMatchToHome();
     });
     document.getElementById('btn-game-guide')?.addEventListener('click', () => {
       this.audio.unlockAndStartBgm();
@@ -671,11 +962,21 @@ class CarromDuoGame {
       this.audio.playClick();
       this.settings.musicEnabled = this.audio.toggleMusic();
       if (this.settings.musicEnabled && this.settings.musicVolume <= 0) {
-        this.settings.musicVolume = DEFAULT_SETTINGS.musicVolume;
+        this.settings.musicVolume = 0.65;
         this.audio.setMusicVolume(this.settings.musicVolume);
       }
       this.updateToggleLabels();
       this.persistSettings();
+    });
+
+    // Connection status pills open Settings so players can connect to a live server
+    document.getElementById('fr-conn-pill')?.addEventListener('click', () => {
+      this.audio.playClick();
+      this.openModal('settings');
+    });
+    document.getElementById('fl-conn-pill')?.addEventListener('click', () => {
+      this.audio.playClick();
+      this.openModal('settings');
     });
 
     // Gameplay Voice Chat Mic Toggle
@@ -722,6 +1023,7 @@ class CarromDuoGame {
       this.audio.playClick();
       this.voice.stop();
       this.net.cancel();
+      this.net.updatePresence('online', this.settings.profile);
       this.showScreen('title');
     });
     document.getElementById('btn-rematch')?.addEventListener('click', () => {
@@ -753,6 +1055,14 @@ class CarromDuoGame {
       const musicOn = this.audio.isMusicEnabled();
       const musicPct = Math.round(this.audio.getMusicVolume() * 100);
       const sfxMuted = this.audio.isSfxMuted();
+      const currentWs = this.settings.wsServerUrl || this.net.getActiveServerUrl();
+      const connMode = this.net.getConnectionMode();
+      const connText =
+        connMode === 'server'
+          ? 'Connected to Live Server'
+          : connMode === 'connecting'
+            ? 'Connecting...'
+            : 'Local Tab Relay (Set URL for Cross-Device)';
 
       body.innerHTML = `
         <div class="setting-row-stack">
@@ -788,6 +1098,16 @@ class CarromDuoGame {
           <span>Rule Set</span>
           <button class="small-pill-btn" id="m-toggle-mode">${this.selectedMode.toUpperCase()}</button>
         </div>
+        <div class="setting-row-stack">
+          <div class="setting-row-top">
+            <span>Multiplayer Server</span>
+            <span style="font-size:11px; color:var(--ink-muted);" id="m-ws-status">${connText}</span>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <input id="m-ws-url" class="friends-search-input" style="min-height:36px; font-size:12px; padding:6px 10px;" placeholder="wss://your-server-host" value="${escapeHtml(currentWs)}" aria-label="Multiplayer WebSocket Server URL">
+            <button class="small-pill-btn" id="m-ws-save">CONNECT</button>
+          </div>
+        </div>
       `;
 
       const musicToggleBtn = body.querySelector('#m-toggle-music') as HTMLButtonElement | null;
@@ -799,7 +1119,7 @@ class CarromDuoGame {
         this.audio.playClick();
         const enabled = this.audio.toggleMusic();
         if (enabled && this.audio.getMusicVolume() <= 0) {
-          this.audio.setMusicVolume(DEFAULT_SETTINGS.musicVolume);
+          this.audio.setMusicVolume(0.65);
         }
         this.settings.musicEnabled = enabled;
         this.settings.musicVolume = this.audio.getMusicVolume();
@@ -863,6 +1183,19 @@ class CarromDuoGame {
         (e.currentTarget as HTMLElement).textContent = this.selectedMode.toUpperCase();
         this.persistSettings();
       });
+
+      body.querySelector('#m-ws-save')?.addEventListener('click', () => {
+        this.audio.playClick();
+        const inp = body.querySelector('#m-ws-url') as HTMLInputElement | null;
+        const url = (inp?.value || '').trim();
+        this.settings.wsServerUrl = url;
+        this.persistSettings();
+        this.net.setCustomServerUrl(url);
+        const stEl = body.querySelector('#m-ws-status');
+        if (stEl) {
+          stEl.textContent = url ? 'Connecting...' : 'Switched to Local Tab Relay';
+        }
+      });
     } else if (kind === 'modes') {
       title.textContent = 'GAME MODES';
       body.innerHTML = `
@@ -916,10 +1249,22 @@ class CarromDuoGame {
     } else if (kind === 'profile') {
       title.textContent = 'PLAYER PROFILE';
       const p = this.settings.profile;
+      const myTag = getFriendTag(p.name, p.tag);
       body.innerHTML = `
         <div class="setting-row">
+          <span>Friend Tag</span>
+          <div style="display:flex; align-items:center; gap:6px;">
+            <strong style="font-family:'CarromDisplay'; color:var(--ink-plum);">${escapeHtml(myTag)}</strong>
+            <button class="small-pill-btn" id="m-copy-tag">COPY</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span>Account ID</span>
+          <span style="font-size:11px; color:var(--ink-muted); font-family:monospace;">${escapeHtml(p.id)}</span>
+        </div>
+        <div class="setting-row">
           <span>Display Name</span>
-          <input id="m-name-input" class="room-input" style="max-width:170px; font-size:14px; letter-spacing:0.5px;" maxlength="12" value="${p.name}">
+          <input id="m-name-input" class="room-input" style="max-width:170px; font-size:14px; letter-spacing:0.5px;" maxlength="12" value="${escapeHtml(p.name)}">
         </div>
         <div class="setting-row">
           <span>Avatar</span>
@@ -928,8 +1273,16 @@ class CarromDuoGame {
             <button class="small-pill-btn" id="m-av-girl">Girl</button>
           </div>
         </div>
-        <button class="coral-cta-btn" id="m-save-profile" style="width:100%;">SAVE</button>
+        <button class="coral-cta-btn" id="m-save-profile" style="width:100%;">SAVE PROFILE</button>
       `;
+      body.querySelector('#m-copy-tag')?.addEventListener('click', () => {
+        this.audio.playClick();
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(myTag).catch(() => {});
+        }
+        const btn = body.querySelector('#m-copy-tag');
+        if (btn) btn.textContent = 'COPIED!';
+      });
       body.querySelector('#m-av-boy')?.addEventListener('click', () => {
         this.audio.playClick();
         this.settings.profile.avatar = 'assets/avatar_boy.png';
@@ -944,10 +1297,20 @@ class CarromDuoGame {
         this.audio.playClick();
         const inp = body.querySelector('#m-name-input') as HTMLInputElement;
         if (inp && inp.value.trim()) {
-          this.settings.profile.name = inp.value.trim().toUpperCase().slice(0, 12);
+          const cleanName = inp.value
+            .trim()
+            .toUpperCase()
+            .replace(/[^A-Z0-9_ -]/g, '')
+            .replace(/\s+/g, '_')
+            .slice(0, 12);
+          if (cleanName.length >= 2) {
+            this.settings.profile.name = cleanName;
+          }
         }
+        this.settings.profile.initialized = true;
         this.persistSettings();
         this.updateProfileUI();
+        this.net.registerProfile(this.settings.profile, 'online');
         this.infoModal.classList.add('hidden');
       });
     }
@@ -1340,61 +1703,45 @@ class CarromDuoGame {
     const mode = this.selectedMode === 'practice' ? 'classic' : this.selectedMode;
     this.showScreen('friends');
     const code = this.net.createRoom(mode, this.settings.profile);
-    this.net.sendFriendInvite(friend.name, mode, this.settings.profile);
+    this.net.sendFriendInvite(friend.id, mode, this.settings.profile);
     if (navigator.clipboard) {
       navigator.clipboard.writeText(code).catch(() => {});
     }
     this.setText(
       'fr-status',
-      `Invite sent to ${friend.name}! Room code ${code} copied — share it so they can join directly.`
+      `Live invite sent to ${friend.name}! Room code ${code} copied — waiting for them to join.`
     );
     this.updateFriendsLobbyUI();
   }
 
-  private addFriendByName(rawName: string): void {
-    const clean = normalizeFriendName(rawName);
-    if (clean.length < 2) {
-      this.friendsFeedback = { text: 'Enter a player name (at least 2 characters).', tone: 'err' };
+  private searchRealPlayers(rawQuery: string): void {
+    const q = rawQuery.trim().toUpperCase();
+    this.userSearchQuery = q;
+    if (q.length < 2) {
+      this.userSearchResults = [];
+      this.friendsFeedback = { text: 'Enter at least 2 characters (name or Name#Tag).', tone: 'err' };
       this.renderFriendsListScreen();
       return;
     }
-    if (clean === this.settings.profile.name.toUpperCase()) {
-      this.friendsFeedback = { text: "That's your own player name!", tone: 'err' };
-      this.renderFriendsListScreen();
-      return;
-    }
-    if (this.settings.friends.some((f) => f.name.toUpperCase() === clean)) {
-      this.friendsFeedback = { text: `${clean} is already in your Friends list.`, tone: 'err' };
-      this.renderFriendsListScreen();
-      return;
-    }
-
-    // If there is a pending incoming request from this player, accept it directly
-    const pendingReq = this.settings.friendRequests.find((r) => r.name.toUpperCase() === clean);
-    if (pendingReq) {
-      this.acceptFriendRequest(pendingReq.id);
-      return;
-    }
-
-    const suggested = SUGGESTED_PLAYERS.find((p) => p.name.toUpperCase() === clean);
-    const newFriend: FriendEntry = suggested
-      ? { ...suggested, id: `fr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` }
-      : {
-          id: `fr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          name: clean,
-          avatar: clean.length % 2 === 0 ? 'assets/avatar_girl.png' : 'assets/avatar_boy.png',
-          level: 14 + (clean.charCodeAt(0) % 24),
-          trophies: 1050 + (clean.charCodeAt(0) % 12) * 80,
-          status: 'online',
-          statusDetail: 'In Lobby',
-        };
-
-    this.settings.friends.push(newFriend);
-    this.audio.playVictory();
-    this.friendsFeedback = { text: `Added ${newFriend.name} to your Friends list!`, tone: 'ok' };
-    this.persistSettings();
-    this.updateFriendsBadge();
+    this.friendsFeedback = { text: `Searching real players for "${q}"...`, tone: '' };
     this.renderFriendsListScreen();
+    this.net.searchUsers(q);
+  }
+
+  private sendRealFriendRequestByQuery(rawQuery: string): void {
+    const q = rawQuery.trim().toUpperCase();
+    if (q.length < 2) {
+      this.friendsFeedback = { text: 'Enter a real player Name or Name#Tag.', tone: 'err' };
+      this.renderFriendsListScreen();
+      return;
+    }
+    const myTag = getFriendTag(this.settings.profile.name, this.settings.profile.tag).toUpperCase();
+    if (q === myTag || q === this.settings.profile.name.toUpperCase()) {
+      this.friendsFeedback = { text: "That's your own Friend Tag!", tone: 'err' };
+      this.renderFriendsListScreen();
+      return;
+    }
+    this.net.sendFriendRequest({ targetQuery: q });
   }
 
   private acceptFriendRequest(reqId: string): void {
@@ -1403,18 +1750,20 @@ class CarromDuoGame {
     const req = this.settings.friendRequests[idx];
     this.settings.friendRequests.splice(idx, 1);
 
-    if (!this.settings.friends.some((f) => f.name.toUpperCase() === req.name.toUpperCase())) {
+    if (!this.settings.friends.some((f) => f.id === req.fromId)) {
       this.settings.friends.push({
-        id: `fr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: req.fromId || req.id,
+        tag: req.tag,
         name: req.name,
         avatar: req.avatar,
         level: req.level,
         trophies: req.trophies,
         status: 'online',
-        statusDetail: 'Just joined',
+        statusDetail: 'Online Now',
       });
     }
 
+    this.net.acceptFriendRequest(req);
     this.audio.playVictory();
     this.friendsFeedback = { text: `Accepted ${req.name}! You can now invite them to play.`, tone: 'ok' };
     this.persistSettings();
@@ -1427,6 +1776,7 @@ class CarromDuoGame {
     if (idx === -1) return;
     const req = this.settings.friendRequests[idx];
     this.settings.friendRequests.splice(idx, 1);
+    this.net.declineFriendRequest(req);
     this.audio.playClick();
     this.friendsFeedback = { text: `Declined friend request from ${req.name}.`, tone: '' };
     this.persistSettings();
@@ -1439,6 +1789,7 @@ class CarromDuoGame {
     if (idx === -1) return;
     const removed = this.settings.friends[idx];
     this.settings.friends.splice(idx, 1);
+    this.net.removeFriend(friendId);
     this.audio.playClick();
     this.friendsFeedback = { text: `Removed ${removed.name} from Friends.`, tone: '' };
     this.persistSettings();
@@ -1448,6 +1799,7 @@ class CarromDuoGame {
 
   private renderFriendsListScreen(): void {
     this.updateFriendsBadge();
+    this.updateConnectionPills(this.net.getConnectionMode());
 
     document.querySelectorAll<HTMLButtonElement>('.friends-tab-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.ftab === this.friendsTab);
@@ -1491,7 +1843,7 @@ class CarromDuoGame {
       if (filtered.length === 0) {
         listEl.innerHTML = `
           <div class="friends-empty-state">
-            ${q ? `No friends match "${escapeHtml(this.friendsSearchQuery.trim())}".` : 'No friends yet! Open the "+ Add" tab to add players.'}
+            ${q ? `No friends match "${escapeHtml(this.friendsSearchQuery.trim())}".` : 'No friends added yet. Open "+ Add" to search real players by Name#Tag!'}
           </div>
         `;
         return;
@@ -1507,6 +1859,7 @@ class CarromDuoGame {
               ? 'In-Match'
               : 'Offline';
         const detail = friend.statusDetail ? ` • ${escapeHtml(friend.statusDetail)}` : '';
+        const tagSuffix = friend.tag ? `#${escapeHtml(friend.tag)}` : '';
 
         card.innerHTML = `
           <div class="friend-avatar-wrap">
@@ -1516,7 +1869,7 @@ class CarromDuoGame {
           </div>
           <div class="friend-meta">
             <div class="friend-name-row">
-              <span class="friend-name">${escapeHtml(friend.name)}</span>
+              <span class="friend-name">${escapeHtml(friend.name)}${tagSuffix}</span>
               <span class="friend-status-pill ${friend.status}">
                 <span class="status-dot ${friend.status}"></span>${statusLabel}
               </span>
@@ -1526,7 +1879,7 @@ class CarromDuoGame {
           <div class="friend-actions">
             ${
               friend.status === 'online'
-                ? `<button class="invite-play-btn" data-invite="${friend.id}">Invite to Play</button>`
+                ? `<button class="invite-play-btn" data-invite="${friend.id}">Invite</button>`
                 : ''
             }
             <button class="ghost-icon-btn" data-remove="${friend.id}" title="Remove Friend" aria-label="Remove ${escapeHtml(friend.name)}">✕</button>
@@ -1549,7 +1902,7 @@ class CarromDuoGame {
       if (this.settings.friendRequests.length === 0) {
         listEl.innerHTML = `
           <div class="friends-empty-state">
-            No incoming friend requests right now. Share your Friend Tag from "+ Add"!
+            No incoming friend requests right now. Share your Friend Tag from "+ Add" so real friends can add you!
           </div>
         `;
         return;
@@ -1558,6 +1911,7 @@ class CarromDuoGame {
       for (const req of this.settings.friendRequests) {
         const card = document.createElement('div');
         card.className = 'friend-card';
+        const tagSuffix = req.tag ? `#${escapeHtml(req.tag)}` : '';
         card.innerHTML = `
           <div class="friend-avatar-wrap">
             <img src="${req.avatar}" alt="${escapeHtml(req.name)}">
@@ -1565,7 +1919,7 @@ class CarromDuoGame {
           </div>
           <div class="friend-meta">
             <div class="friend-name-row">
-              <span class="friend-name">${escapeHtml(req.name)}</span>
+              <span class="friend-name">${escapeHtml(req.name)}${tagSuffix}</span>
               <span class="friend-status-pill online">Request</span>
             </div>
             <div class="friend-sub">🏆 ${formatNum(req.trophies)}${req.note ? ` • "${escapeHtml(req.note)}"` : ''}</div>
@@ -1586,13 +1940,13 @@ class CarromDuoGame {
       return;
     }
 
-    // "+ Add" Tab: Own Friend Tag + Add by Username + Suggested Players
-    const myTag = getFriendTag(this.settings.profile.name);
+    // "+ Add" Tab: Own Unique Friend Tag + Real Player Search & Friend Request
+    const myTag = getFriendTag(this.settings.profile.name, this.settings.profile.tag);
     const tagCard = document.createElement('div');
     tagCard.className = 'friend-tag-card';
     tagCard.innerHTML = `
       <div>
-        <div style="font-size:11px; font-weight:700; color:var(--ink-muted);">YOUR FRIEND TAG</div>
+        <div style="font-size:11px; font-weight:700; color:var(--ink-muted);">YOUR UNIQUE FRIEND TAG</div>
         <div style="font-family:'CarromDisplay'; font-size:18px; color:var(--ink-plum); letter-spacing:0.6px;">${escapeHtml(myTag)}</div>
       </div>
       <button class="small-pill-btn" id="btn-copy-my-tag">COPY TAG</button>
@@ -1610,40 +1964,45 @@ class CarromDuoGame {
     const addBox = document.createElement('div');
     addBox.className = 'room-panel';
     addBox.innerHTML = `
-      <strong style="font-family:'CarromDisplay'; font-size:15px; color:var(--ink-plum);">ADD FRIEND BY USERNAME</strong>
+      <strong style="font-family:'CarromDisplay'; font-size:15px; color:var(--ink-plum);">FIND REAL PLAYERS</strong>
       <div class="friends-search-row">
         <input
           class="friends-search-input"
           id="fl-add-input"
           type="text"
-          maxlength="20"
-          placeholder="Enter username or tag..."
-          aria-label="Enter friend username"
+          maxlength="24"
+          value="${escapeHtml(this.userSearchQuery)}"
+          placeholder="Enter Name or Name#Tag..."
+          aria-label="Search real players"
         >
-        <button class="small-pill-btn" id="btn-fl-add-submit">ADD</button>
+        <button class="small-pill-btn" id="btn-fl-search-real">SEARCH</button>
+        <button class="small-pill-btn" id="btn-fl-add-submit">REQUEST</button>
       </div>
     `;
     const addInput = addBox.querySelector('#fl-add-input') as HTMLInputElement | null;
+    addBox.querySelector('#btn-fl-search-real')?.addEventListener('click', () => {
+      this.audio.playClick();
+      this.searchRealPlayers(addInput?.value || '');
+    });
     addBox.querySelector('#btn-fl-add-submit')?.addEventListener('click', () => {
-      this.addFriendByName(addInput?.value || '');
+      this.audio.playClick();
+      this.sendRealFriendRequestByQuery(addInput?.value || '');
     });
     addInput?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
-        this.addFriendByName(addInput.value);
+        this.searchRealPlayers(addInput.value);
       }
     });
     listEl.appendChild(addBox);
 
-    const existingNames = new Set(this.settings.friends.map((f) => f.name.toUpperCase()));
-    const availableSuggestions = SUGGESTED_PLAYERS.filter((p) => !existingNames.has(p.name.toUpperCase()));
-    if (availableSuggestions.length > 0) {
+    if (this.userSearchResults.length > 0) {
       const heading = document.createElement('div');
       heading.style.cssText =
         "font-family:'CarromDisplay'; font-size:13px; color:var(--ink-muted); letter-spacing:0.6px; padding:4px 4px 0;";
-      heading.textContent = 'SUGGESTED PLAYERS';
+      heading.textContent = 'REAL PLAYERS FOUND';
       listEl.appendChild(heading);
 
-      for (const player of availableSuggestions) {
+      for (const player of this.userSearchResults) {
         const card = document.createElement('div');
         card.className = `friend-card status-${player.status}`;
         const statusLabel =
@@ -1652,6 +2011,9 @@ class CarromDuoGame {
             : player.status === 'in-match'
               ? 'In-Match'
               : 'Offline';
+        const isAlreadyFriend =
+          player.alreadyFriend || this.settings.friends.some((f) => f.id === player.id);
+
         card.innerHTML = `
           <div class="friend-avatar-wrap">
             <img src="${player.avatar}" alt="${escapeHtml(player.name)}">
@@ -1660,7 +2022,7 @@ class CarromDuoGame {
           </div>
           <div class="friend-meta">
             <div class="friend-name-row">
-              <span class="friend-name">${escapeHtml(player.name)}</span>
+              <span class="friend-name">${escapeHtml(player.name)}#${escapeHtml(player.tag)}</span>
               <span class="friend-status-pill ${player.status}">
                 <span class="status-dot ${player.status}"></span>${statusLabel}
               </span>
@@ -1668,14 +2030,29 @@ class CarromDuoGame {
             <div class="friend-sub">🏆 ${formatNum(player.trophies)}</div>
           </div>
           <div class="friend-actions">
-            <button class="small-pill-btn" data-add-sug="${escapeHtml(player.name)}">+ Add</button>
+            ${
+              isAlreadyFriend
+                ? `<span class="friend-status-pill online">Friends</span>`
+                : player.requestPending
+                  ? `<span class="friend-status-pill in-match">Sent</span>`
+                  : `<button class="small-pill-btn" data-req-id="${escapeHtml(player.id)}">Send Request</button>`
+            }
           </div>
         `;
-        card.querySelector('[data-add-sug]')?.addEventListener('click', () => {
-          this.addFriendByName(player.name);
+        card.querySelector('[data-req-id]')?.addEventListener('click', () => {
+          this.audio.playClick();
+          this.net.sendFriendRequest({ targetId: player.id });
         });
         listEl.appendChild(card);
       }
+    } else {
+      const tip = document.createElement('div');
+      tip.className = 'friends-empty-state';
+      tip.textContent =
+        this.net.getConnectionMode() === 'server'
+          ? 'Only real registered players appear here. Search by your friend’s Name or Name#Tag to send a live friend request.'
+          : 'Only real players appear here. Connect both devices to the Multiplayer Server (tap the status pill above) or open a second tab to search and add real friends.';
+      listEl.appendChild(tip);
     }
   }
 
@@ -1711,6 +2088,7 @@ class CarromDuoGame {
 
   private canLocalPlayerAct(): boolean {
     if (this.uiScreen !== 'playing' || this.phase !== 'aiming') return false;
+    if (this.isLeaveModalOpen()) return false;
     if (this.matchType === 'local' || this.matchType === 'practice') return true;
     if (this.matchType === 'ai') return this.rules.activePlayer === 1;
     // Online / Friends: only act when activePlayer matches localPlayer
@@ -1818,6 +2196,11 @@ class CarromDuoGame {
 
     // Optional desktop keyboard accessibility (Left/Right/A/D to position striker, Space to flick)
     window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.isLeaveModalOpen()) {
+        this.audio.playClick();
+        this.closeLeaveMatchModal();
+        return;
+      }
       if (!this.canLocalPlayerAct()) return;
       if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
       const striker = this.world.getStriker();
@@ -1983,6 +2366,7 @@ class CarromDuoGame {
     if (rematchBtn) rematchBtn.textContent = '↻ REMATCH!';
 
     this.practiceBar.classList.toggle('visible', mode === 'practice');
+    this.net.updatePresence('in-match', this.settings.profile);
     this.showScreen('playing');
     this.resetStrikerForActivePlayer();
     this.updateHUD();
@@ -2053,8 +2437,13 @@ class CarromDuoGame {
       return;
     }
 
+    const pauseOfflineTimers =
+      this.isLeaveModalOpen() &&
+      (this.matchType === 'ai' || this.matchType === 'local' || this.net.opponentIsBot);
+
     // Turn timer in Online / Friends / AI modes
     if (
+      !pauseOfflineTimers &&
       this.uiScreen === 'playing' &&
       this.phase === 'aiming' &&
       (this.matchType === 'online' || this.matchType === 'friends' || this.matchType === 'ai')
@@ -2072,7 +2461,7 @@ class CarromDuoGame {
     }
 
     // AI smooth striker slide & shot execution
-    if (this.isAiTurn() && this.aiPendingPlan) {
+    if (!pauseOfflineTimers && this.isAiTurn() && this.aiPendingPlan) {
       this.aiSlideProgress = Math.min(1, this.aiSlideProgress + dt * 1.9);
       const ease = 1 - Math.pow(1 - this.aiSlideProgress, 3);
       const curX = this.aiSlideStartX + (this.aiPendingPlan.strikerX - this.aiSlideStartX) * ease;
@@ -2175,7 +2564,6 @@ class CarromDuoGame {
 
     if (this.rules.winner) {
       this.phase = 'aiming';
-      this.audio.playVictory();
       const localPlayerId: PlayerId =
         this.matchType === 'online' || this.matchType === 'friends' ? this.net.localPlayer : 1;
       const localWon =
@@ -2183,30 +2571,48 @@ class CarromDuoGame {
           ? this.rules.winner === 1
           : this.rules.winner === localPlayerId;
 
+      if (localWon) {
+        this.audio.playVictory();
+      } else {
+        this.audio.playDefeat();
+      }
+
       const queenCoveredByLocal =
         (localPlayerId === 1 && this.rules.queenState === 'covered-p1') ||
         (localPlayerId === 2 && this.rules.queenState === 'covered-p2');
 
-      const coinsEarned = localWon ? 1500 : 350;
-      const gemsEarned = localWon ? (queenCoveredByLocal ? 40 : 30) : 10;
+      const stake = getMatchStake(this.matchType);
+      let coinsDelta = 0;
+      let gemsEarned = 0;
+      let trophiesDelta = 0;
+      let xpGain = 0;
 
       if (localWon) {
         this.settings.p1Wins++;
-        this.settings.profile.coins += coinsEarned;
+        coinsDelta = stake > 0 ? stake * 2 : 200;
+        gemsEarned = queenCoveredByLocal ? 40 : 25;
+        trophiesDelta = this.matchType === 'online' ? 35 : this.matchType === 'friends' ? 20 : 10;
+        xpGain = 300;
+        this.settings.profile.coins += coinsDelta;
         this.settings.profile.gems += gemsEarned;
-        this.settings.profile.trophies += 35;
-        this.settings.profile.xp += 450;
+        this.settings.profile.trophies += trophiesDelta;
+        this.settings.profile.xp += xpGain;
       } else {
         this.settings.p2Wins++;
-        this.settings.profile.coins += coinsEarned;
-        this.settings.profile.gems += gemsEarned;
-        this.settings.profile.xp += 180;
+        const coinsDeducted = Math.min(this.settings.profile.coins, stake);
+        coinsDelta = -coinsDeducted;
+        this.settings.profile.coins = Math.max(0, this.settings.profile.coins - coinsDeducted);
+        trophiesDelta =
+          this.matchType === 'online' ? -Math.min(this.settings.profile.trophies, 15) : 0;
+        this.settings.profile.trophies = Math.max(0, this.settings.profile.trophies + trophiesDelta);
+        xpGain = 80;
+        this.settings.profile.xp += xpGain;
       }
 
       while (this.settings.profile.xp >= this.settings.profile.xpToNext) {
         this.settings.profile.xp -= this.settings.profile.xpToNext;
         this.settings.profile.level++;
-        this.settings.profile.xpToNext = Math.round(this.settings.profile.xpToNext * 1.15);
+        this.settings.profile.xpToNext = Math.round(this.settings.profile.xpToNext * 1.18);
       }
 
       if (this.rules.mode === 'freestyle') {
@@ -2218,8 +2624,9 @@ class CarromDuoGame {
       }
 
       this.persistSettings();
+      this.net.updatePresence('online', this.settings.profile);
       this.updateProfileUI();
-      this.showGameOver(localWon, coinsEarned, gemsEarned);
+      this.showGameOver(localWon, coinsDelta, gemsEarned, trophiesDelta, xpGain);
     } else {
       this.phase = 'aiming';
       this.resetStrikerForActivePlayer();
@@ -2233,35 +2640,71 @@ class CarromDuoGame {
     this.updateHUD();
   }
 
-  private showGameOver(localWon: boolean, coinsEarned = 1500, gemsEarned = 30): void {
+  private showGameOver(
+    localWon: boolean,
+    coinsDelta = 1000,
+    gemsEarned = 25,
+    trophiesDelta = 35,
+    xpGain = 300
+  ): void {
     // Cleanly tear down voice chat & release microphone when match finishes
     this.voice.stop();
 
     const p = this.settings.profile;
-    this.setText('winner-title', localWon ? 'VICTORY!' : 'MATCH COMPLETE');
-    this.setText('winner-reason', localWon ? `MATCH WON • ${this.rules.winReason}` : this.rules.winReason);
+    this.gameoverScreen.classList.toggle('defeat', !localWon);
+    this.setText('go-result-icon', localWon ? '👑' : '💔');
+    this.setText('winner-title', localWon ? 'YOU WON!' : 'YOU LOST!');
+    this.setText(
+      'winner-reason',
+      localWon ? `MATCH WON • ${this.rules.winReason}` : `DEFEAT • ${this.rules.winReason}`
+    );
+    this.setText('go-mvp-tag', localWon ? 'MVP!' : 'BETTER LUCK NEXT TIME');
+
+    const isP1Local =
+      this.matchType !== 'friends' && this.matchType !== 'online' ? true : this.net.localPlayer === 1;
+    const p1Profile = isP1Local ? p : this.opponentInfo;
+    const p2Profile = isP1Local ? this.opponentInfo : p;
 
     const p1Img = document.getElementById('go-p1-avatar') as HTMLImageElement;
     const p2Img = document.getElementById('go-p2-avatar') as HTMLImageElement;
-    if (p1Img) p1Img.src = p.avatar;
-    if (p2Img) p2Img.src = this.opponentInfo.avatar;
+    if (p1Img) p1Img.src = p1Profile.avatar;
+    if (p2Img) p2Img.src = p2Profile.avatar;
 
-    this.setText('go-p1-name', p.name);
-    this.setText('go-p2-name', this.opponentInfo.name);
-    this.setText('go-p1-lvl', String(p.level));
-    this.setText('go-p2-lvl', String(this.opponentInfo.level));
+    this.setText('go-p1-name', p1Profile.name);
+    this.setText('go-p2-name', p2Profile.name);
+    this.setText('go-p1-lvl', String(p1Profile.level));
+    this.setText('go-p2-lvl', String(p2Profile.level));
     this.setText('final-p1', String(this.rules.p1Score));
     this.setText('final-p2', String(this.rules.p2Score));
 
-    this.setText('reward-coins', `+${formatNum(coinsEarned)} ★`);
-    this.setText('reward-gems', `+${gemsEarned} ♦ Gems Earned`);
-    this.setText('reward-trophies', localWon ? '+35' : '+5');
+    this.setText('reward-coins-label', localWon ? 'COINS & GEMS' : 'MATCH STAKE LOST');
+    const coinsEl = document.getElementById('reward-coins');
+    if (coinsEl) {
+      coinsEl.textContent =
+        coinsDelta > 0
+          ? `+${formatNum(coinsDelta)} ★`
+          : coinsDelta < 0
+            ? `-${formatNum(Math.abs(coinsDelta))} ★`
+            : '0 ★';
+      coinsEl.classList.toggle('loss', coinsDelta < 0);
+    }
+    this.setText(
+      'reward-gems',
+      localWon ? `+${gemsEarned} ♦ Gems Earned` : `Balance: ${formatNum(p.coins)} ★`
+    );
+
+    const trophiesEl = document.getElementById('reward-trophies');
+    if (trophiesEl) {
+      trophiesEl.textContent =
+        trophiesDelta > 0 ? `+${trophiesDelta}` : trophiesDelta < 0 ? `${trophiesDelta}` : '0';
+      trophiesEl.classList.toggle('loss', trophiesDelta < 0);
+    }
     this.setText('reward-rank-sub', getLeagueName(p.trophies));
 
     const pct = Math.min(100, Math.round((p.xp / p.xpToNext) * 100));
     this.setText('go-xp-lvl', String(p.level));
     this.setText('go-xp-pct', `${pct}%`);
-    this.setText('go-xp-text', `${formatNum(p.xp)} / ${formatNum(p.xpToNext)} XP (+${localWon ? 450 : 180} XP)`);
+    this.setText('go-xp-text', `${formatNum(p.xp)} / ${formatNum(p.xpToNext)} XP (+${xpGain} XP)`);
     const xpFill = document.getElementById('go-xp-fill');
     if (xpFill) xpFill.style.width = `${pct}%`;
 

@@ -1538,6 +1538,48 @@
       color: var(--ink-plum);
     }
 
+    .pastel-modal.confirm-modal {
+      width: min(360px, 92vw);
+      text-align: center;
+      gap: 14px;
+      padding: 20px 18px 18px;
+    }
+    .confirm-modal-icon {
+      width: 54px;
+      height: 54px;
+      margin: 0 auto -4px;
+      border-radius: 50%;
+      background: linear-gradient(180deg, #ffe7ef, #fbd0df);
+      border: 2.5px solid #e5be7e;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 26px;
+      box-shadow: 0 6px 14px rgba(176, 102, 126, 0.22);
+    }
+    .confirm-modal-msg {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.45;
+      font-weight: 700;
+      color: var(--ink-muted);
+      padding: 0 4px;
+    }
+    .confirm-modal-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 2px;
+    }
+    .confirm-modal-actions .lavender-cta-btn,
+    .confirm-modal-actions .coral-cta-btn {
+      min-width: 0;
+      width: 100%;
+      min-height: 46px;
+      padding: 9px 14px;
+      font-size: 16px;
+    }
+
     .skin-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -2308,10 +2350,111 @@
       .invite-play-btn { padding: 5px 9px; font-size: 11px; }
       .friends-tab-btn { font-size: 12px; }
     }
+
+    /* ================= DEFEAT / LOSS RESULT THEME ================= */
+    #gameover-screen.defeat .sakura-ribbon {
+      background: linear-gradient(180deg, #e7d4e6 0%, #cfa5be 55%, #b882a2 100%);
+      border-color: #a66c88;
+    }
+    #gameover-screen.defeat .brand-ribbon-title {
+      background: linear-gradient(180deg, #fff5f8 0%, #ffd0dc 55%, #f594ac 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      filter: drop-shadow(0 2px 0 #7a344c) drop-shadow(0 4px 8px rgba(110, 42, 66, 0.35));
+    }
+    #gameover-screen.defeat .mvp-tag {
+      background: linear-gradient(180deg, #f3e4ec, #dfc5d2);
+      border-color: #c69fb2;
+      color: #7c485e;
+    }
+    #gameover-screen.defeat .victory-chibi-img {
+      filter: saturate(0.65) brightness(0.95);
+    }
+    .reward-value.loss {
+      color: #c93854;
+    }
+
+    /* ================= LIVE CONNECTION PILL & REAL-TIME SOCIAL TOAST ================= */
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 99px;
+      font-size: 11px;
+      font-weight: 700;
+      background: rgba(255, 251, 249, 0.9);
+      border: 1.5px solid #e6c6d2;
+      color: var(--ink-plum);
+      cursor: pointer;
+    }
+    .conn-pill.server {
+      border-color: #8ee0b4;
+      background: #ebfbf2;
+      color: #167342;
+    }
+    .conn-pill.connecting {
+      border-color: #f0ca82;
+      background: #fff8e8;
+      color: #9c6210;
+    }
+
+    #social-toast-layer {
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 65;
+      width: min(390px, 92vw);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .social-toast {
+      pointer-events: auto;
+      background: rgba(255, 250, 248, 0.97);
+      border: 2px solid #e5b77e;
+      border-radius: 18px;
+      padding: 10px 12px;
+      box-shadow: 0 12px 28px rgba(120, 62, 88, 0.32);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      animation: toastSlideIn 0.22s ease-out;
+    }
+    @keyframes toastSlideIn {
+      from { transform: translateY(-14px); opacity: 0; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+    .social-toast-copy {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .social-toast-copy strong {
+      font-family: 'CarromDisplay', sans-serif;
+      font-size: 14px;
+      color: var(--ink-plum);
+    }
+    .social-toast-copy span {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-muted);
+    }
+    .social-toast-actions {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
   </style>
   
 </head>
 <body class="on-menu">
+  <!-- Real-Time Social / Friend / Invite Notification Layer -->
+  <div id="social-toast-layer" aria-live="polite"></div>
   <!-- Subtle Drifting Sakura Petals -->
   <div id="petal-layer" aria-hidden="true">
     <span class="bg-petal" style="left:8%; animation-duration:11s; animation-delay:0s;"></span>
@@ -2327,17 +2470,17 @@
       <div class="profile-pill" id="btn-open-profile" role="button" tabindex="0">
         <div class="profile-avatar-ring">
           <img id="home-avatar" src="assets/avatar_boy.png" alt="Player Avatar">
-          <span class="lvl-star" id="home-lvl">24</span>
+          <span class="lvl-star" id="home-lvl">1</span>
         </div>
         <div class="profile-text">
-          <span class="profile-name" id="home-name">SAKURA_DUO</span>
-          <span class="league-badge" id="home-league">👑 PRO LEAGUE III</span>
+          <span class="profile-name" id="home-name">PLAYER</span>
+          <span class="league-badge" id="home-league">👑 ROOKIE LEAGUE</span>
         </div>
       </div>
 
       <div class="home-right-tools">
-        <span class="currency-pill" id="btn-home-coins" role="button" tabindex="0" style="cursor:pointer;" title="Open Shop"><span class="coin-icon">★</span><span id="home-coins">3,500</span></span>
-        <span class="currency-pill" id="btn-home-gems" role="button" tabindex="0" style="cursor:pointer;" title="Open Shop"><span class="gem-icon">♦</span><span id="home-gems">80</span></span>
+        <span class="currency-pill" id="btn-home-coins" role="button" tabindex="0" style="cursor:pointer;" title="Open Shop"><span class="coin-icon">★</span><span id="home-coins">1,000</span></span>
+        <span class="currency-pill" id="btn-home-gems" role="button" tabindex="0" style="cursor:pointer;" title="Open Shop"><span class="gem-icon">♦</span><span id="home-gems">20</span></span>
         <button class="round-icon-btn" id="btn-settings" aria-label="Settings">⚙</button>
       </div>
     </header>
@@ -2358,7 +2501,7 @@
           <div class="pill-icon-box"><img src="assets/avatar_girl.png" alt="Online"></div>
           <div class="pill-copy">
             <strong>PLAY ONLINE</strong>
-            <span>Real-Time 1v1 Matches</span>
+            <span>Real-Time 1v1 • 500 ★ Stake</span>
           </div>
         </button>
 
@@ -2366,7 +2509,7 @@
           <div class="pill-icon-box"><img src="assets/avatar_boy.png" alt="Friends"></div>
           <div class="pill-copy">
             <strong>PLAY WITH FRIENDS</strong>
-            <span>2-Player Room Codes</span>
+            <span>Live 2-Player Room Codes</span>
           </div>
         </button>
 
@@ -2374,7 +2517,7 @@
           <div class="pill-icon-box"><img src="assets/avatar_bot.png" alt="Bot"></div>
           <div class="pill-copy">
             <strong>VS COMPUTER</strong>
-            <span>Practice &amp; Train</span>
+            <span>Practice &amp; Train • 250 ★ Stake</span>
           </div>
         </button>
 
@@ -2412,8 +2555,8 @@
     <div class="subscreen-top">
       <button class="round-icon-btn" id="btn-mm-back" aria-label="Back">↩</button>
       <div class="home-right-tools">
-        <span class="currency-pill"><span class="coin-icon">★</span><span id="mm-coins">3,500</span></span>
-        <span class="currency-pill"><span class="gem-icon">♦</span><span id="mm-gems">80</span></span>
+        <span class="currency-pill"><span class="coin-icon">★</span><span id="mm-coins">1,000</span></span>
+        <span class="currency-pill"><span class="gem-icon">♦</span><span id="mm-gems">20</span></span>
       </div>
     </div>
 
@@ -2432,9 +2575,9 @@
         <div class="vs-player-slot">
           <div class="vs-avatar-box">
             <img id="mm-p1-avatar" src="assets/avatar_boy.png" alt="You">
-            <span class="lvl-star" id="mm-p1-lvl">24</span>
+            <span class="lvl-star" id="mm-p1-lvl">1</span>
           </div>
-          <span class="vs-player-name" id="mm-p1-name">SAKURA_DUO</span>
+          <span class="vs-player-name" id="mm-p1-name">PLAYER</span>
           <span class="vs-player-tag">READY</span>
         </div>
 
@@ -2473,6 +2616,8 @@
     </div>
 
     <div class="match-center">
+      <button class="conn-pill" id="fr-conn-pill" title="Configure Multiplayer Server">🟣 Local Tab Relay</button>
+
       <div class="room-panel">
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <strong style="font-family:'CarromDisplay'; font-size:16px;">CREATE A ROOM</strong>
@@ -2489,11 +2634,11 @@
       </div>
 
       <div class="vs-card">
-        <span class="vs-badge-top">LOBBY</span>
+        <span class="vs-badge-top">LOBBY • 500 ★ STAKE</span>
         <div class="vs-player-slot">
           <div class="vs-avatar-box">
             <img id="fr-p1-avatar" src="assets/avatar_boy.png" alt="Host">
-            <span class="lvl-star" id="fr-p1-lvl">24</span>
+            <span class="lvl-star" id="fr-p1-lvl">1</span>
           </div>
           <span class="vs-player-name" id="fr-p1-name">YOU</span>
           <span class="vs-player-tag" id="fr-p1-ready">NOT READY</span>
@@ -2529,12 +2674,16 @@
     </div>
 
     <div class="friends-shell">
+      <div style="display:flex; justify-content:center;">
+        <button class="conn-pill" id="fl-conn-pill" title="Configure Multiplayer Server">🟣 Local Tab Relay</button>
+      </div>
+
       <div class="friends-tabs" role="tablist">
         <button class="friends-tab-btn active" id="fl-tab-friends" data-ftab="friends" role="tab">
           Friends <span class="tab-count-pill" id="fl-count-friends">0</span>
         </button>
         <button class="friends-tab-btn" id="fl-tab-requests" data-ftab="requests" role="tab">
-          Requests <span class="tab-count-pill alert" id="fl-count-requests">0</span>
+          Requests <span class="tab-count-pill" id="fl-count-requests">0</span>
         </button>
         <button class="friends-tab-btn" id="fl-tab-add" data-ftab="add" role="tab">
           + Add
@@ -2543,7 +2692,7 @@
 
       <div class="friends-toolbar" id="fl-toolbar">
         <div class="friends-search-row">
-          <input class="friends-search-input" id="fl-search-input" type="text" maxlength="24" placeholder="Search friends by name..." aria-label="Search friends">
+          <input class="friends-search-input" id="fl-search-input" type="text" maxlength="24" placeholder="Filter your friends..." aria-label="Search friends">
         </div>
         <div class="friends-status-summary" id="fl-status-summary"></div>
       </div>
@@ -2565,7 +2714,7 @@
       </div>
       <div class="util-right">
         <span class="currency-pill" id="game-room-pill" style="display:none;">ROOM: ----</span>
-        <span class="currency-pill"><span class="coin-icon">★</span><span id="game-coins">3,500</span></span>
+        <span class="currency-pill"><span class="coin-icon">★</span><span id="game-coins">1,000</span></span>
       </div>
     </header>
 
@@ -2576,10 +2725,10 @@
           <div class="hud-avatar">
             <img id="hud-p1-avatar" src="assets/avatar_boy.png" alt="Player 1">
             <span class="voice-badge" id="voice-p1" title="Voice Active">🎙</span>
-            <span class="lvl-star" id="hud-p1-lvl">24</span>
+            <span class="lvl-star" id="hud-p1-lvl">1</span>
           </div>
           <div class="hud-p-info">
-            <span class="hud-p-name" id="name-p1">SAKURA_DUO</span>
+            <span class="hud-p-name" id="name-p1">PLAYER</span>
             <div class="hud-score-bar p1">
               <span id="score-p1">0</span>
               <span class="queen-pill-mini" id="queen-p1">QUEEN</span>
@@ -2596,10 +2745,10 @@
           <div class="hud-avatar">
             <img id="hud-p2-avatar" src="assets/avatar_girl.png" alt="Player 2">
             <span class="voice-badge" id="voice-p2" title="Voice Active">🔊</span>
-            <span class="lvl-star" id="hud-p2-lvl">38</span>
+            <span class="lvl-star" id="hud-p2-lvl">1</span>
           </div>
           <div class="hud-p-info">
-            <span class="hud-p-name" id="name-p2">HANA_🌸</span>
+            <span class="hud-p-name" id="name-p2">OPPONENT</span>
             <div class="hud-score-bar p2">
               <span id="score-p2">0</span>
               <span class="queen-pill-mini" id="queen-p2">QUEEN</span>
@@ -2674,65 +2823,65 @@
     </div>
   </div>
 
-  <!-- ================= 4. VICTORY / RESULT SCREEN ================= -->
+  <!-- ================= 4. VICTORY / DEFEAT RESULT SCREEN ================= -->
   <section class="screen-layer hidden" id="gameover-screen">
     <div class="victory-container">
-      <div class="victory-crown">👑</div>
+      <div class="victory-crown" id="go-result-icon">👑</div>
       <div class="sakura-ribbon">
-        <h2 class="brand-ribbon-title" id="winner-title" style="font-size:34px;">VICTORY!</h2>
+        <h2 class="brand-ribbon-title" id="winner-title" style="font-size:34px;">YOU WON!</h2>
       </div>
       <div class="brand-subtitle" id="winner-reason">MATCH WON!</div>
 
-      <img class="victory-chibi-img" id="victory-art" src="assets/victory_chibi.png" alt="Victory">
+      <img class="victory-chibi-img" id="victory-art" src="assets/victory_chibi.png" alt="Match Result">
 
-      <span class="mvp-tag">MVP!</span>
+      <span class="mvp-tag" id="go-mvp-tag">MVP!</span>
       <div class="victory-score-card">
         <div class="vs-player-slot">
           <div class="hud-avatar">
             <img id="go-p1-avatar" src="assets/avatar_boy.png" alt="P1">
-            <span class="lvl-star" id="go-p1-lvl">24</span>
+            <span class="lvl-star" id="go-p1-lvl">1</span>
           </div>
           <span class="vs-player-name" id="go-p1-name">YOU</span>
-          <div class="hud-score-bar p1" id="final-p1">12</div>
+          <div class="hud-score-bar p1" id="final-p1">0</div>
         </div>
         <span style="font-family:'CarromDisplay'; font-size:20px; color:#c8647c;">VS</span>
         <div class="vs-player-slot">
           <div class="hud-avatar">
             <img id="go-p2-avatar" src="assets/avatar_girl.png" alt="P2">
-            <span class="lvl-star" id="go-p2-lvl">38</span>
+            <span class="lvl-star" id="go-p2-lvl">1</span>
           </div>
-          <span class="vs-player-name" id="go-p2-name">HANA_🌸</span>
-          <div class="hud-score-bar p2" id="final-p2">8</div>
+          <span class="vs-player-name" id="go-p2-name">OPPONENT</span>
+          <div class="hud-score-bar p2" id="final-p2">0</div>
         </div>
       </div>
 
       <div class="reward-row">
         <div class="reward-card">
-          <small>COINS &amp; GEMS</small>
-          <div class="reward-value" id="reward-coins">+1,500 ★</div>
+          <small id="reward-coins-label">COINS &amp; GEMS</small>
+          <div class="reward-value" id="reward-coins">+1,000 ★</div>
           <div class="reward-sub" id="reward-gems">+30 ♦ Gems Earned</div>
         </div>
         <div class="reward-card">
           <small>RANK TROPHIES</small>
           <div class="reward-value" id="reward-trophies">+35</div>
-          <div class="reward-sub" id="reward-rank-sub">PRO LEAGUE III</div>
+          <div class="reward-sub" id="reward-rank-sub">ROOKIE LEAGUE</div>
         </div>
       </div>
 
       <div class="xp-card">
         <div class="xp-star-badge">
           <small>LVL</small>
-          <strong id="go-xp-lvl">24</strong>
+          <strong id="go-xp-lvl">1</strong>
         </div>
         <div class="xp-bar-col">
           <div style="display:flex; justify-content:space-between; font-family:'CarromDisplay'; font-size:12px;">
             <span>XP &amp; LEVEL</span>
-            <span id="go-xp-pct">85%</span>
+            <span id="go-xp-pct">0%</span>
           </div>
           <div class="xp-bar-track">
             <div class="xp-bar-fill" id="go-xp-fill"></div>
           </div>
-          <div style="font-size:11px; font-weight:700; color:var(--ink-muted);" id="go-xp-text">1,850 / 2,200 XP (+450 XP)</div>
+          <div style="font-size:11px; font-weight:700; color:var(--ink-muted);" id="go-xp-text">0 / 500 XP (+300 XP)</div>
         </div>
       </div>
 
@@ -2751,6 +2900,24 @@
         <button class="round-icon-btn" id="btn-close-modal" aria-label="Close">✕</button>
       </div>
       <div id="modal-body" style="display:flex; flex-direction:column; gap:10px;"></div>
+    </div>
+  </div>
+
+  <!-- ================= LEAVE MATCH CONFIRMATION MODAL ================= -->
+  <div class="modal-backdrop hidden" id="leave-match-modal" role="dialog" aria-modal="true" aria-labelledby="leave-modal-title">
+    <div class="pastel-modal confirm-modal">
+      <div class="modal-header">
+        <h3 id="leave-modal-title">LEAVE MATCH?</h3>
+        <button class="round-icon-btn" id="btn-leave-close" aria-label="Stay in match">✕</button>
+      </div>
+      <div class="confirm-modal-icon" aria-hidden="true">🌸</div>
+      <p class="confirm-modal-msg" id="leave-modal-msg">
+        Leaving now will end your current match and lose your progress.
+      </p>
+      <div class="confirm-modal-actions">
+        <button class="lavender-cta-btn" id="btn-leave-stay">STAY</button>
+        <button class="coral-cta-btn" id="btn-leave-confirm">LEAVE</button>
+      </div>
     </div>
   </div>
 

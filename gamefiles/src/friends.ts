@@ -1,110 +1,4 @@
-import { FriendEntry, FriendRequest, FriendStatus } from './types';
-
-export const DEFAULT_FRIENDS: FriendEntry[] = [
-  {
-    id: 'fr_hana',
-    name: 'HANA_SAKURA',
-    avatar: 'assets/avatar_girl.png',
-    level: 38,
-    trophies: 1920,
-    status: 'online',
-    statusDetail: 'In Lobby',
-  },
-  {
-    id: 'fr_haru',
-    name: 'HARU_PRO',
-    avatar: 'assets/avatar_boy.png',
-    level: 31,
-    trophies: 1540,
-    status: 'online',
-    statusDetail: 'Ready to Play',
-  },
-  {
-    id: 'fr_momo',
-    name: 'MOMO_DUO',
-    avatar: 'assets/avatar_girl.png',
-    level: 27,
-    trophies: 1410,
-    status: 'in-match',
-    statusDetail: 'Classic 1v1',
-  },
-  {
-    id: 'fr_ren',
-    name: 'REN_BLOSSOM',
-    avatar: 'assets/avatar_boy.png',
-    level: 42,
-    trophies: 2260,
-    status: 'offline',
-    statusDetail: 'Last seen 2h ago',
-  },
-  {
-    id: 'fr_yuki',
-    name: 'YUKI_STAR',
-    avatar: 'assets/avatar_girl.png',
-    level: 19,
-    trophies: 1080,
-    status: 'offline',
-    statusDetail: 'Last seen yesterday',
-  },
-];
-
-export const DEFAULT_FRIEND_REQUESTS: FriendRequest[] = [
-  {
-    id: 'req_kai',
-    name: 'KAI_STRIKER',
-    avatar: 'assets/avatar_boy.png',
-    level: 29,
-    trophies: 1490,
-    note: 'Great match earlier!',
-  },
-  {
-    id: 'req_sora',
-    name: 'SORA_PEARL',
-    avatar: 'assets/avatar_girl.png',
-    level: 21,
-    trophies: 1180,
-    note: "Let's play Carrom Duo!",
-  },
-];
-
-export const SUGGESTED_PLAYERS: FriendEntry[] = [
-  {
-    id: 'sug_aoi',
-    name: 'AOI_ZEN',
-    avatar: 'assets/avatar_girl.png',
-    level: 26,
-    trophies: 1380,
-    status: 'online',
-    statusDetail: 'In Lobby',
-  },
-  {
-    id: 'sug_kenji',
-    name: 'KENJI_GOLD',
-    avatar: 'assets/avatar_boy.png',
-    level: 34,
-    trophies: 1760,
-    status: 'online',
-    statusDetail: 'Looking for 1v1',
-  },
-  {
-    id: 'sug_mei',
-    name: 'MEI_PETAL',
-    avatar: 'assets/avatar_girl.png',
-    level: 22,
-    trophies: 1210,
-    status: 'in-match',
-    statusDetail: 'Freestyle 120',
-  },
-  {
-    id: 'sug_taro',
-    name: 'TARO_WOOD',
-    avatar: 'assets/avatar_boy.png',
-    level: 17,
-    trophies: 960,
-    status: 'offline',
-    statusDetail: 'Last seen 4h ago',
-  },
-];
+import { FriendEntry, FriendStatus, PlayerProfile } from './types';
 
 const STATUS_ORDER: Record<FriendStatus, number> = {
   online: 0,
@@ -120,8 +14,51 @@ export function sortFriendsByStatus(friends: FriendEntry[]): FriendEntry[] {
   });
 }
 
-export function getFriendTag(name: string): string {
-  const clean = (name || 'SAKURA_DUO').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 12) || 'PLAYER';
+export function generateUniqueAccountId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `acc_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+  const rand = Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
+  return `acc_${Date.now().toString(36)}_${rand.slice(0, 10)}`;
+}
+
+export function generateUniqueTag(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return String(1000 + (buf[0] % 9000));
+  }
+  return String(1000 + Math.floor(Math.random() * 9000));
+}
+
+export function createFreshProfile(): PlayerProfile {
+  const tag = generateUniqueTag();
+  return {
+    id: generateUniqueAccountId(),
+    tag,
+    name: `PLAYER_${tag}`,
+    avatar: 'assets/avatar_boy.png',
+    level: 1,
+    xp: 0,
+    xpToNext: 500,
+    coins: 1000,
+    gems: 20,
+    trophies: 0,
+    strikerSkin: 'sakura-pearl',
+    coinSet: 'sakura-blossom',
+    unlockedStrikers: ['sakura-pearl'],
+    unlockedCoinSets: ['sakura-blossom'],
+    dailyClaimedDate: '',
+    initialized: false,
+  };
+}
+
+export function getFriendTag(name: string, tag?: string): string {
+  const clean = (name || 'PLAYER').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 12) || 'PLAYER';
+  const cleanTag = (tag || '').replace(/[^0-9]/g, '').slice(0, 4);
+  if (cleanTag.length === 4) {
+    return `${clean}#${cleanTag}`;
+  }
   let hash = 0;
   for (let i = 0; i < clean.length; i++) {
     hash = (hash * 31 + clean.charCodeAt(i)) % 9000;

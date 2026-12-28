@@ -22,17 +22,29 @@ export interface VoiceCallbacks {
   onToast?: (msg: string, isError?: boolean) => void;
 }
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ],
-};
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
+  { urls: 'stun:stun4.l.google.com:19302' },
+];
+
+function getRtcConfig(): RTCConfiguration {
+  const custom =
+    typeof window !== 'undefined' && Array.isArray(window.CARROM_ICE_SERVERS)
+      ? window.CARROM_ICE_SERVERS
+      : [];
+  return {
+    iceServers: [...custom, ...DEFAULT_ICE_SERVERS],
+    iceCandidatePoolSize: 4,
+  };
+}
 
 /**
- * Real-time peer-to-peer WebRTC voice chat signaled over CarromNetworkClient.
- * Handles microphone permissions on explicit user click, mute/unmute, speaking VAD,
- * remote audio playback, and full resource teardown on match end.
+ * Production-ready peer-to-peer WebRTC voice chat signaled over CarromNetworkClient.
+ * Implements W3C Perfect Negotiation (glare-free), ICE restart on failure,
+ * mobile browser autoplay unlock on user gesture, VAD indicators, and full teardown.
  */
 export class CarromVoiceChat {
   private callbacks: VoiceCallbacks;
@@ -55,6 +67,15 @@ export class CarromVoiceChat {
   private connected = false;
   private statusText = 'Voice Off';
   private isInitiator = false;
+
+  // Perfect Negotiation state
+  private makingOffer = false;
+  private ignoreOffer = false;
+  private iceRestartAttempted = false;
+
+  // Mobile autoplay unlock listener
+  private unlockBound: (() => void) | null = null;
+  private needsPlaybackUnlock = false;
 
   constructor(callbacks: VoiceCallbacks) {
     this.callbacks = callbacks;
@@ -92,22 +113,34 @@ export class CarromVoiceChat {
     }
     this.active = true;
     this.isInitiator = isInitiator;
-    this.statusText = this.micOn ? 'Mic Live' : 'Voice Ready';
+    this.iceRestartAttempted = false;
+    this.statusText = this.micOn ? (this.connected ? 'Voice Live' : 'Mic On') : 'Voice Ready';
     this.emitState();
   }
 
   /** Toggle local microphone on/off (requests permission on first activation) */
   public async toggleMic(): Promise<boolean> {
     if (!this.active) {
-      this.callbacks.onToast?.('Voice chat is available in Online & Friend Rooms.');
+      this.callbacks.onToast?.('Voice chat is available in Live Rooms with a friend.');
       return false;
     }
+
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      this.statusText = 'HTTPS Needed';
+      this.emitState();
+      this.callbacks.onToast?.('Microphone access requires HTTPS or localhost.', true);
+      return false;
+    }
+
     if (!this.isSupported()) {
       this.statusText = 'Voice Unsupported';
       this.emitState();
       this.callbacks.onToast?.('Voice chat is not supported in this browser.', true);
       return false;
     }
+
+    // Resume remote audio playback on this user gesture if mobile autoplay was blocked
+    this.tryResumeRemotePlayback();
 
     // If we already have a local stream, simply toggle track enabled
     if (this.localStream) {
@@ -137,7 +170,6 @@ export class CarromVoiceChat {
       });
 
       if (!this.active) {
-        // Session ended while permission prompt was open
         stream.getTracks().forEach((t) => t.stop());
         return false;
       }
@@ -148,27 +180,50 @@ export class CarromVoiceChat {
       this.ensurePeerConnection();
 
       if (this.pc) {
+        const senders = this.pc.getSenders();
         for (const track of stream.getAudioTracks()) {
           track.enabled = true;
-          this.pc.addTrack(track, stream);
+          const alreadySending = senders.some((s) => s.track && s.track.kind === 'audio');
+          if (alreadySending) {
+            const audioSender = senders.find((s) => s.track && s.track.kind === 'audio');
+            await audioSender?.replaceTrack(track);
+          } else {
+            this.pc.addTrack(track, stream);
+          }
         }
-        await this.createAndSendOffer();
+        // Trigger negotiation if onnegotiationneeded did not already start an offer
+        if (!this.makingOffer && this.pc.signalingState === 'stable') {
+          await this.createAndSendOffer(false);
+        }
       }
 
-      this.statusText = this.connected ? 'Voice Live' : 'Mic On';
+      this.statusText = this.connected ? 'Voice Live' : 'Connecting...';
       this.callbacks.sendSignal({ kind: 'state', micOn: true, speaking: false });
       this.emitState();
       return true;
-    } catch {
+    } catch (err) {
       this.micOn = false;
-      this.statusText = 'Mic Denied';
+      const errName = err instanceof DOMException ? err.name : '';
+      let msg = 'Microphone permission denied or unavailable.';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        msg = 'Microphone permission denied. Allow mic access in browser settings.';
+        this.statusText = 'Mic Denied';
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        msg = 'No microphone detected on this device.';
+        this.statusText = 'No Mic';
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        msg = 'Microphone is currently in use by another app.';
+        this.statusText = 'Mic Busy';
+      } else {
+        this.statusText = 'Mic Error';
+      }
       this.emitState();
-      this.callbacks.onToast?.('Microphone permission denied or unavailable.', true);
+      this.callbacks.onToast?.(msg, true);
       return false;
     }
   }
 
-  /** Handle incoming WebRTC signal from CarromNetworkClient */
+  /** Handle incoming WebRTC signal from CarromNetworkClient using Perfect Negotiation */
   public async handleSignal(payload: VoiceSignalPayload): Promise<void> {
     if (!this.active || !payload) return;
 
@@ -183,18 +238,35 @@ export class CarromVoiceChat {
     if (typeof RTCPeerConnection === 'undefined') return;
 
     try {
-      if (payload.kind === 'offer' && payload.sdp) {
-        this.ensurePeerConnection();
-        if (!this.pc) return;
+      this.ensurePeerConnection();
+      if (!this.pc) return;
 
-        // Avoid glare if both sides offered simultaneously
-        if (this.pc.signalingState !== 'stable') {
-          if (this.isInitiator) return;
+      const polite = !this.isInitiator;
+
+      if (payload.kind === 'offer' && payload.sdp) {
+        const offerCollision =
+          this.makingOffer || this.pc.signalingState !== 'stable';
+        this.ignoreOffer = !polite && offerCollision;
+        if (this.ignoreOffer) {
+          return;
+        }
+
+        if (offerCollision && this.pc.signalingState !== 'stable') {
           await this.pc.setLocalDescription({ type: 'rollback' });
         }
 
         await this.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
         await this.flushPendingCandidates();
+
+        // If we already have local mic tracks not yet added, attach them before answering
+        if (this.localStream) {
+          const senders = this.pc.getSenders();
+          for (const track of this.localStream.getAudioTracks()) {
+            if (!senders.some((s) => s.track === track)) {
+              this.pc.addTrack(track, this.localStream);
+            }
+          }
+        }
 
         const answer = await this.pc.createAnswer();
         await this.pc.setLocalDescription(answer);
@@ -202,16 +274,22 @@ export class CarromVoiceChat {
           kind: 'answer',
           sdp: this.pc.localDescription?.toJSON() || answer,
         });
-      } else if (payload.kind === 'answer' && payload.sdp && this.pc) {
+      } else if (payload.kind === 'answer' && payload.sdp) {
         if (this.pc.signalingState === 'have-local-offer') {
           await this.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
           await this.flushPendingCandidates();
         }
       } else if (payload.kind === 'ice' && payload.candidate) {
-        if (this.pc && this.pc.remoteDescription) {
-          await this.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
-        } else {
-          this.pendingCandidates.push(payload.candidate);
+        try {
+          if (this.pc.remoteDescription && this.pc.remoteDescription.type) {
+            await this.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+          } else {
+            this.pendingCandidates.push(payload.candidate);
+          }
+        } catch {
+          if (!this.ignoreOffer) {
+            // ignore transient candidate race
+          }
         }
       }
     } catch {
@@ -222,8 +300,13 @@ export class CarromVoiceChat {
   private ensurePeerConnection(): void {
     if (this.pc || typeof RTCPeerConnection === 'undefined') return;
 
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = new RTCPeerConnection(getRtcConfig());
     this.pc = pc;
+
+    pc.onnegotiationneeded = async () => {
+      if (!this.active || !this.pc || this.makingOffer) return;
+      await this.createAndSendOffer(false);
+    };
 
     pc.onicecandidate = (ev) => {
       if (ev.candidate) {
@@ -234,14 +317,42 @@ export class CarromVoiceChat {
       }
     };
 
+    pc.oniceconnectionstatechange = () => {
+      const iceState = pc.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed') {
+        this.connected = true;
+        this.iceRestartAttempted = false;
+        this.statusText = this.micOn ? 'Voice Live' : 'Listening';
+        this.emitState();
+      } else if (iceState === 'failed' && this.active && !this.iceRestartAttempted) {
+        this.iceRestartAttempted = true;
+        this.statusText = 'Reconnecting...';
+        this.emitState();
+        if (this.isInitiator) {
+          this.createAndSendOffer(true).catch(() => {});
+        }
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       const st = pc.connectionState;
       this.connected = st === 'connected';
       if (st === 'connected') {
         this.statusText = this.micOn ? 'Voice Live' : 'Listening';
+        this.tryResumeRemotePlayback();
       } else if (st === 'connecting') {
         this.statusText = 'Connecting...';
-      } else if (st === 'disconnected' || st === 'failed' || st === 'closed') {
+      } else if (st === 'failed') {
+        this.connected = false;
+        this.remoteSpeaking = false;
+        if (!this.iceRestartAttempted && this.isInitiator && this.active) {
+          this.iceRestartAttempted = true;
+          this.statusText = 'Reconnecting...';
+          this.createAndSendOffer(true).catch(() => {});
+        } else {
+          this.statusText = 'Voice Failed';
+        }
+      } else if (st === 'disconnected' || st === 'closed') {
         this.connected = false;
         this.remoteSpeaking = false;
         this.statusText = this.micOn ? 'Mic On' : 'Voice Ready';
@@ -261,10 +372,15 @@ export class CarromVoiceChat {
     this.startVadLoop();
   }
 
-  private async createAndSendOffer(): Promise<void> {
-    if (!this.pc) return;
+  private async createAndSendOffer(iceRestart = false): Promise<void> {
+    if (!this.pc || !this.active) return;
     try {
-      const offer = await this.pc.createOffer({ offerToReceiveAudio: true });
+      this.makingOffer = true;
+      const offer = await this.pc.createOffer({
+        offerToReceiveAudio: true,
+        iceRestart,
+      });
+      if (this.pc.signalingState !== 'stable') return;
       await this.pc.setLocalDescription(offer);
       this.callbacks.sendSignal({
         kind: 'offer',
@@ -272,6 +388,8 @@ export class CarromVoiceChat {
       });
     } catch {
       // ignore
+    } finally {
+      this.makingOffer = false;
     }
   }
 
@@ -292,20 +410,60 @@ export class CarromVoiceChat {
       const audio = document.createElement('audio');
       audio.autoplay = true;
       audio.setAttribute('playsinline', 'true');
-      audio.volume = 0.9;
+      audio.setAttribute('webkit-playsinline', 'true');
+      audio.volume = 1.0;
       audio.style.display = 'none';
       document.body.appendChild(audio);
       this.remoteAudioEl = audio;
     }
     this.remoteAudioEl.srcObject = stream;
     this.remoteAudioEl.play().catch(() => {
-      // Autoplay will resume on next user gesture
+      this.needsPlaybackUnlock = true;
+      this.bindPlaybackUnlock();
+      this.callbacks.onToast?.("Tap anywhere to hear your friend's voice!");
     });
+  }
+
+  private bindPlaybackUnlock(): void {
+    if (this.unlockBound) return;
+    this.unlockBound = () => {
+      this.tryResumeRemotePlayback();
+    };
+    document.addEventListener('pointerdown', this.unlockBound, { passive: true });
+    document.addEventListener('touchstart', this.unlockBound, { passive: true });
+    document.addEventListener('click', this.unlockBound, { passive: true });
+  }
+
+  private unbindPlaybackUnlock(): void {
+    if (!this.unlockBound) return;
+    document.removeEventListener('pointerdown', this.unlockBound);
+    document.removeEventListener('touchstart', this.unlockBound);
+    document.removeEventListener('click', this.unlockBound);
+    this.unlockBound = null;
+  }
+
+  private tryResumeRemotePlayback(): void {
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {});
+    }
+    if (this.remoteAudioEl && this.remoteAudioEl.srcObject) {
+      this.remoteAudioEl
+        .play()
+        .then(() => {
+          this.needsPlaybackUnlock = false;
+          this.unbindPlaybackUnlock();
+        })
+        .catch(() => {
+          this.needsPlaybackUnlock = true;
+        });
+    }
   }
 
   private ensureAudioCtx(): AudioContext | null {
     if (typeof window === 'undefined') return null;
-    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const Ctor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return null;
     if (!this.audioCtx) {
       try {
@@ -364,9 +522,13 @@ export class CarromVoiceChat {
     if (this.vadInterval !== null) return;
     this.vadInterval = window.setInterval(() => {
       if (!this.active) return;
-      const nextLocal = this.micOn && this.measureRms(this.localAnalyser) > 0.032;
+      if (this.needsPlaybackUnlock && this.remoteAudioEl && !this.remoteAudioEl.paused) {
+        this.needsPlaybackUnlock = false;
+        this.unbindPlaybackUnlock();
+      }
+      const nextLocal = this.micOn && this.measureRms(this.localAnalyser) > 0.03;
       const nextRemote = this.remoteAnalyser
-        ? this.measureRms(this.remoteAnalyser) > 0.025
+        ? this.measureRms(this.remoteAnalyser) > 0.022
         : this.remoteSpeaking;
 
       if (nextLocal !== this.localSpeaking || nextRemote !== this.remoteSpeaking) {
@@ -395,6 +557,11 @@ export class CarromVoiceChat {
     this.remoteSpeaking = false;
     this.statusText = 'Voice Off';
     this.pendingCandidates = [];
+    this.makingOffer = false;
+    this.ignoreOffer = false;
+    this.iceRestartAttempted = false;
+    this.needsPlaybackUnlock = false;
+    this.unbindPlaybackUnlock();
 
     if (this.vadInterval !== null) {
       window.clearInterval(this.vadInterval);
@@ -432,8 +599,10 @@ export class CarromVoiceChat {
 
     if (this.pc) {
       try {
+        this.pc.onnegotiationneeded = null;
         this.pc.ontrack = null;
         this.pc.onicecandidate = null;
+        this.pc.oniceconnectionstatechange = null;
         this.pc.onconnectionstatechange = null;
         this.pc.close();
       } catch {

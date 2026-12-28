@@ -389,6 +389,36 @@ export class CarromAudio {
     });
   }
 
+  /** Gentle descending minor cadence on match defeat */
+  public playDefeat(): void {
+    this.vibrate([22, 35, 36]);
+    if (this.sfxMuted) return;
+    if (this.loadedKeys.has('foul')) {
+      this.mgr.playSfx('foul', { volume: 0.42, rate: 0.9, minGapMs: 50 });
+    }
+    const ctx = this.mgr.context;
+    const out = this.mgr.sfxGain;
+    if (!ctx || !out || ctx.state !== 'running') return;
+
+    const now = ctx.currentTime;
+    const notes = [440, 392, 349.23, 293.66];
+    notes.forEach((freq, i) => {
+      const t = now + i * 0.11;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.12, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.48);
+
+      osc.connect(g).connect(out);
+      osc.start(t);
+      osc.stop(t + 0.5);
+    });
+  }
+
   /** Soft tactile wooden bead UI click */
   public playClick(): void {
     if (this.sfxMuted || !this.loadedKeys.has('click')) return;
