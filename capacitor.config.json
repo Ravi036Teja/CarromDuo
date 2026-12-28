@@ -1,0 +1,8 @@
+{
+  "appId": "com.ravi.carromduo",
+  "appName": "Carrom Duo",
+  "webDir": "gamefiles",
+  "server": {
+    "androidScheme": "https"
+  }
+}
